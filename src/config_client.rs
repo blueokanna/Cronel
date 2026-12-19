@@ -1,4 +1,5 @@
 use super::server::{QuicConfig, parse_host_port};
+use crate::core::transport::Protocol;
 use anyhow::anyhow;
 use nextjson::{NsonDeserialize, NsonSerialize};
 use std::path::Path;
@@ -48,6 +49,10 @@ pub struct AuthConfig {
 pub struct TransportConfig {
     #[njson(default = "default_protocol")]
     pub protocol: String,
+
+    /// One verified stream transport to try if the UDP dial is unavailable.
+    #[njson(default, rename = "fallbackProtocol", alias = "fallback_protocol")]
+    pub fallback_protocol: Option<String>,
 
     #[njson(
         default = "default_pool_count",
@@ -116,6 +121,7 @@ impl Default for TransportConfig {
     fn default() -> Self {
         Self {
             protocol: default_protocol(),
+            fallback_protocol: None,
             pool_count: default_pool_count(),
             tcp_mux: default_tcp_mux(),
             mux_keepalive_secs: default_mux_keepalive_secs(),
@@ -161,6 +167,10 @@ impl TransportConfig {
             );
         }
         Ok(())
+    }
+
+    pub(crate) fn uses_yamux(&self, protocol: Protocol) -> bool {
+        self.tcp_mux && protocol != Protocol::Quic
     }
 
     pub fn tcp_keepalive(&self) -> crate::core::net::TcpKeepaliveConfig {
@@ -407,16 +417,14 @@ impl ClientConfig {
 
     fn load_with(path: impl AsRef<Path>, mode: LoadMode) -> anyhow::Result<Self> {
         let path = path.as_ref();
-        let file = super::read_toml_file(path)?;
-        let expanded = match mode {
-            LoadMode::Runtime => Some(super::expand_env_placeholders(&file)?),
+        let mut cfg: Self = match mode {
+            LoadMode::Runtime => super::load_profile(path)?,
             LoadMode::Edit => {
-                super::env::reject_env_placeholders(&file)?;
-                None
+                let source = super::read_config_file(path)?;
+                super::env::reject_env_placeholders(&source)?;
+                super::parse_profile(&source, path, false)?
             }
         };
-        let text = expanded.as_deref().unwrap_or(file.as_str());
-        let mut cfg: Self = super::parse_config_toml(text, path)?;
         let base = path.parent().unwrap_or_else(|| Path::new("."));
         if matches!(mode, LoadMode::Runtime) {
             cfg.resolve_paths(base);
@@ -451,15 +459,15 @@ impl ClientConfig {
     }
 
     pub fn complete(&mut self) {
-        if matches!(
-            self.protocol().ok(),
-            Some(crate::core::transport::Protocol::Quic)
-        ) {
+        // A QUIC profile with a stream fallback still needs its configured tcpMux.
+        if self.protocol().ok() == Some(Protocol::Quic)
+            && self.transport.fallback_protocol.is_none()
+        {
             self.transport.tcp_mux = false;
             self.transport.tls.enable = true;
         }
 
-        if !self.transport.tcp_mux {
+        if !self.uses_yamux() {
             if self.transport.heartbeat_interval < 0 {
                 self.transport.heartbeat_interval = 30;
             }
@@ -493,8 +501,12 @@ impl ClientConfig {
         self.log.validate()?;
         if let Some(config) = &self.cloudflare {
             anyhow::ensure!(
+                self.transport.fallback_protocol.is_none(),
+                "transport.fallbackProtocol is unavailable in Cloudflare mode"
+            );
+            anyhow::ensure!(
                 self.tunnels.is_empty(),
-                "Cloudflare mode uses the dashboard ingress routes; remove [[tunnels]]"
+                "Cloudflare mode uses local ingress rules; remove [[tunnels]]"
             );
             return config.validate();
         }
@@ -510,29 +522,17 @@ impl ClientConfig {
         if port == 0 {
             return Err(anyhow!("server port must be > 0"));
         }
-        let protocol = self.protocol()?;
-        let wss = protocol == crate::core::transport::Protocol::Wss;
+        let (protocol, _) = self.control_protocols()?;
         let tls = &self.transport.tls;
-        if tls.enable || protocol == crate::core::transport::Protocol::Quic {
+        if tls.enable || protocol == Protocol::Quic {
             anyhow::ensure!(
                 tls.cert_file.trim().is_empty() == tls.key_file.trim().is_empty(),
                 "transport.tls.certFile and keyFile must be configured together"
             );
-            rustls::pki_types::ServerName::try_from(self.tls_server_name())
-                .map_err(|_| anyhow!("invalid transport.tls.serverName"))?;
-        }
-        if wss && !self.transport.tls.enable {
-            return Err(anyhow!(
-                "wss requires transport.tls.enable=true for the Cronel origin"
-            ));
-        }
-        if let Some(access) = &self.transport.cloudflare_access {
-            anyhow::ensure!(wss, "cloudflareAccess requires transport.protocol=wss");
-            access.validate()?;
-        }
-        if !self.transport.ws_header_env.is_empty() {
-            anyhow::ensure!(wss, "wsHeaderEnv requires transport.protocol=wss");
-            self.transport.validate_ws_headers()?;
+            anyhow::ensure!(
+                crate::core::tls::valid_server_name(&self.tls_server_name()),
+                "invalid transport.tls.serverName"
+            );
         }
         if self.transport.pool_count < 1 {
             return Err(anyhow!(
@@ -692,7 +692,7 @@ impl ClientConfig {
     }
 
     fn server_address(&self) -> anyhow::Result<(String, u16)> {
-        let port = if self.protocol()? == crate::core::transport::Protocol::Wss {
+        let port = if self.protocol()? == Protocol::Wss {
             443
         } else {
             9527
@@ -724,8 +724,8 @@ impl ClientConfig {
         self.server.trim().to_string()
     }
 
-    pub fn protocol(&self) -> anyhow::Result<crate::core::transport::Protocol> {
-        crate::core::transport::Protocol::parse(&self.transport.protocol).ok_or_else(|| {
+    pub fn protocol(&self) -> anyhow::Result<Protocol> {
+        Protocol::parse(&self.transport.protocol).ok_or_else(|| {
             anyhow::anyhow!(
                 "unsupported transport.protocol {:?}, use tcp|quic|websocket|wss|kcp",
                 self.transport.protocol
@@ -733,17 +733,44 @@ impl ClientConfig {
         })
     }
 
+    pub(crate) fn control_protocols(&self) -> anyhow::Result<(Protocol, Option<Protocol>)> {
+        let primary = self.protocol()?;
+        let wss = primary == Protocol::Wss;
+        if wss && !self.transport.tls.enable {
+            return Err(anyhow!(
+                "wss requires transport.tls.enable=true for the Cronel origin"
+            ));
+        }
+        // Edge credentials require WSS on every connection, including the primary.
+        if let Some(access) = &self.transport.cloudflare_access {
+            anyhow::ensure!(wss, "cloudflareAccess requires transport.protocol=wss");
+            access.validate()?;
+        }
+        if !self.transport.ws_header_env.is_empty() {
+            anyhow::ensure!(wss, "wsHeaderEnv requires transport.protocol=wss");
+            self.transport.validate_ws_headers()?;
+        }
+
+        let Some(raw) = &self.transport.fallback_protocol else {
+            return Ok((primary, None));
+        };
+        anyhow::ensure!(
+            matches!(primary, Protocol::Quic | Protocol::Kcp),
+            "transport.fallbackProtocol requires transport.protocol=quic or kcp"
+        );
+        anyhow::ensure!(
+            self.transport.tls.enable,
+            "transport.fallbackProtocol requires transport.tls.enable=true"
+        );
+        let fallback = match Protocol::parse(raw) {
+            Some(protocol @ (Protocol::Tcp | Protocol::Wss)) if !raw.trim().is_empty() => protocol,
+            _ => return Err(anyhow!("transport.fallbackProtocol must be tcp or wss")),
+        };
+        Ok((primary, Some(fallback)))
+    }
+
     pub fn uses_yamux(&self) -> bool {
-        self.transport.tcp_mux
-            && matches!(
-                self.protocol().ok(),
-                Some(
-                    crate::core::transport::Protocol::Tcp
-                        | crate::core::transport::Protocol::Websocket
-                        | crate::core::transport::Protocol::Wss
-                        | crate::core::transport::Protocol::Kcp
-                )
-            )
+        self.protocol().is_ok_and(|p| self.transport.uses_yamux(p))
     }
 
     pub fn connection_settings_eq(&self, other: &Self) -> bool {
@@ -756,5 +783,61 @@ impl ClientConfig {
             && self.auth == other.auth
             && self.transport == other.transport
             && self.udp_packet_size == other.udp_packet_size
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn profile(transport: &str) -> ClientConfig {
+        let mut cfg: ClientConfig = super::super::parse_config_toml(
+            &format!("server='[::1]'\n[transport]\n{transport}"),
+            Path::new("agent.toml"),
+        )
+        .unwrap();
+        cfg.complete();
+        cfg
+    }
+
+    #[test]
+    fn failover_preserves_the_udp_endpoint_and_stream_mux_setting() {
+        let quic = profile("protocol='quic'");
+        assert_eq!(quic.control_protocols().unwrap(), (Protocol::Quic, None));
+        assert!(!quic.transport.tcp_mux);
+        let mut cfg = profile("protocol='quic'\nfallbackProtocol='WSS'");
+        cfg.complete();
+        cfg.validate().unwrap();
+        assert_eq!(
+            cfg.control_protocols().unwrap(),
+            (Protocol::Quic, Some(Protocol::Wss))
+        );
+        assert_eq!(cfg.server_port().unwrap(), 9527);
+        assert_eq!(cfg.tls_server_name(), "::1");
+        assert!(cfg.transport.tcp_mux && !cfg.uses_yamux());
+        let kcp = profile("protocol='kcp'\nfallback_protocol='tcp'\ntcpMux=false");
+        kcp.validate().unwrap();
+        assert_eq!(
+            kcp.control_protocols().unwrap(),
+            (Protocol::Kcp, Some(Protocol::Tcp))
+        );
+        assert!(!kcp.uses_yamux());
+    }
+
+    #[test]
+    fn failover_rejects_downgrades_and_wss_only_access_policies() {
+        for settings in [
+            "protocol='tcp'\nfallbackProtocol='wss'",
+            "protocol='wss'\nfallbackProtocol='tcp'",
+            "protocol='quic'\nfallbackProtocol='ws'",
+            "protocol='quic'\nfallbackProtocol=' '",
+            "protocol='kcp'\nfallbackProtocol='quic'",
+            "protocol='kcp'\nfallbackProtocol='tcp'\ntls.enable=false",
+            "protocol='quic'\nfallbackProtocol='wss'\ntls.enable=false",
+            "protocol='quic'\nfallbackProtocol='wss'\nwsHeaderEnv.Authorization='TOKEN'",
+            "protocol='kcp'\nfallbackProtocol='wss'\ncloudflareAccess={clientId='id',clientSecret='value'}",
+        ] {
+            assert!(profile(settings).validate().is_err(), "{settings}");
+        }
     }
 }

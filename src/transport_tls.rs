@@ -1,121 +1,78 @@
 use super::stream::{DynStream, boxed_stream};
-use anyhow::{Context, Result, bail};
-use rcgen::{CertificateParams, KeyPair, SanType};
-use rustls::client::WebPkiServerVerifier;
-use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
-use rustls::server::WebPkiClientVerifier;
-use rustls::{ClientConfig, RootCertStore, ServerConfig};
-use rustls_platform_verifier::BuilderVerifierExt;
+use super::tls_stream;
+use anyhow::{Context, Result, ensure};
+use courierust::courierust_tls::{
+    ClientAuth, ClientConfig, Identity, RootStore, ServerConfig, TlsAcceptor, TlsConnector,
+    TlsVersion, x509,
+};
 use std::sync::Arc;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
-use tokio_rustls::{TlsAcceptor, TlsConnector};
+use tokio::io::AsyncReadExt;
 
 pub const ALPN_CRONEL: &[u8] = b"cronel";
-pub const TLS_HANDSHAKE_TYPE: u8 = 0x16;
+const TLS_HANDSHAKE_TYPE: u8 = 0x16;
 
-pub struct GeneratedCert {
-    pub certs: Vec<CertificateDer<'static>>,
-    pub key: PrivatePkcs8KeyDer<'static>,
+pub(super) fn load_identity(cert_file: &str, key_file: &str) -> Result<Identity> {
+    Identity::from_pem_file(cert_file, key_file)
+        .map_err(|e| anyhow::anyhow!("invalid certificate or key: {e}"))
 }
 
-pub fn generate_self_signed_cert(common_name: &str) -> Result<GeneratedCert> {
-    let mut params = CertificateParams::new(vec![common_name.to_string()])?;
-    params
-        .subject_alt_names
-        .push(SanType::DnsName(common_name.try_into()?));
-    params
-        .subject_alt_names
-        .push(SanType::IpAddress(std::net::IpAddr::V4(
-            std::net::Ipv4Addr::new(127, 0, 0, 1),
-        )));
-
-    let key_pair = KeyPair::generate()?;
-    let cert = params.self_signed(&key_pair)?;
-    let cert_der = CertificateDer::from(cert.der().to_vec());
-    let key_der = PrivatePkcs8KeyDer::from(key_pair.serialize_der());
-
-    Ok(GeneratedCert {
-        certs: vec![cert_der],
-        key: key_der,
-    })
-}
-
-pub fn install_ring_provider() -> Result<()> {
-    let _ = (*crate::tls_provider()).clone().install_default();
-    Ok(())
-}
-
-pub fn load_pem_cert_key(
-    cert_file: &str,
-    key_file: &str,
-) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)> {
-    let certs = CertificateDer::pem_file_iter(cert_file)
-        .with_context(|| format!("open certFile {cert_file}"))?
-        .collect::<Result<Vec<_>, _>>()
-        .context("parse certificate PEM")?;
-    if certs.is_empty() {
-        bail!("no certificates in {cert_file}");
+pub(crate) fn roots(path: &str) -> Result<RootStore> {
+    if path.trim().is_empty() {
+        return crate::system_roots();
     }
-
-    let key = PrivateKeyDer::from_pem_file(key_file)
-        .with_context(|| format!("load private key from {key_file}"))?;
-
-    Ok((certs, key))
-}
-
-fn load_ca_roots(ca_path: &str) -> Result<RootCertStore> {
-    let certs = CertificateDer::pem_file_iter(ca_path)
-        .with_context(|| format!("open trustedCaFile {ca_path}"))?
-        .collect::<Result<Vec<_>, _>>()
-        .context("parse CA PEM")?;
-    if certs.is_empty() {
-        bail!("no CA certificates in {ca_path}");
-    }
-    let mut roots = RootCertStore::empty();
-    for c in certs {
-        roots
-            .add(c)
-            .map_err(|e| anyhow::anyhow!("add CA cert: {e}"))?;
+    let mut roots = RootStore::new();
+    roots
+        .add_pem_file(path)
+        .map_err(|e| anyhow::anyhow!("read trusted CA bundle {path}: {e}"))?;
+    ensure!(!roots.is_empty(), "empty CA bundle {path}");
+    for root in roots.roots() {
+        x509::parse_certificate(&root.der)
+            .map_err(|e| anyhow::anyhow!("invalid CA certificate: {e}"))?;
     }
     Ok(roots)
+}
+
+pub fn server_acceptor(
+    cert_file: &str,
+    key_file: &str,
+    ca_path: &str,
+    common_name: &str,
+    alpn: Vec<Vec<u8>>,
+) -> Result<Arc<TlsAcceptor>> {
+    ensure!(
+        cert_file.trim().is_empty() == key_file.trim().is_empty(),
+        "certFile and keyFile must be configured together"
+    );
+    let identity = if cert_file.trim().is_empty() {
+        let generated = super::generate_self_signed_cert(common_name)?;
+        Identity::from_der(
+            generated.certs.iter().map(|c| c.to_vec()).collect(),
+            generated.key.secret_pkcs8_der().to_vec(),
+        )
+        .map_err(|e| anyhow::anyhow!("generate ephemeral TLS identity: {e}"))?
+    } else {
+        load_identity(cert_file, key_file)?
+    };
+    let mut config = ServerConfig {
+        identity,
+        alpn,
+        ..Default::default()
+    };
+    if !ca_path.trim().is_empty() {
+        config.client_auth = Some(ClientAuth::required(roots(ca_path)?));
+        config.min_version = TlsVersion::Tls13;
+        // Courierust reserves the all-zero value for disabling session tickets.
+        config.session_ticket_key = Some([0; 32]);
+    }
+    Ok(Arc::new(TlsAcceptor::new(config)))
 }
 
 pub fn new_server_tls_config(
     cert_file: &str,
     key_file: &str,
     ca_path: &str,
-) -> Result<Arc<ServerConfig>> {
-    install_ring_provider()?;
-
-    let (certs, key) = if cert_file.trim().is_empty() || key_file.trim().is_empty() {
-        tracing::info!(
-            "transport.tls: no certFile/keyFile — generating ephemeral self-signed cert"
-        );
-        let identity = generate_self_signed_cert("cronel-server")?;
-        (identity.certs, PrivateKeyDer::Pkcs8(identity.key))
-    } else {
-        load_pem_cert_key(cert_file, key_file)?
-    };
-
-    let provider = crate::tls_provider();
-    let config = ServerConfig::builder_with_provider(provider.clone())
-        .with_safe_default_protocol_versions()?;
-    let builder = if ca_path.trim().is_empty() {
-        config.with_no_client_auth()
-    } else {
-        let roots = load_ca_roots(ca_path)?;
-        let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
-            .build()
-            .context("build client cert verifier")?;
-        config.with_client_cert_verifier(verifier)
-    };
-
-    let cfg = builder
-        .with_single_cert(certs, key)
-        .context("build rustls ServerConfig")?;
-
-    Ok(Arc::new(cfg))
+) -> Result<Arc<TlsAcceptor>> {
+    server_acceptor(cert_file, key_file, ca_path, "cronel-server", Vec::new())
 }
 
 pub fn new_client_tls_config(
@@ -123,166 +80,180 @@ pub fn new_client_tls_config(
     key_file: &str,
     ca_path: &str,
 ) -> Result<Arc<ClientConfig>> {
-    install_ring_provider()?;
-
-    let provider = crate::tls_provider();
-    let config = ClientConfig::builder_with_provider(provider.clone())
-        .with_safe_default_protocol_versions()?;
-    let builder = if ca_path.trim().is_empty() {
-        config.with_platform_verifier()?
+    ensure!(
+        cert_file.trim().is_empty() == key_file.trim().is_empty(),
+        "certFile and keyFile must be configured together"
+    );
+    let identity = if cert_file.trim().is_empty() {
+        None
     } else {
-        let roots = load_ca_roots(ca_path)?;
-        let verifier = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider)
-            .build()
-            .context("build server cert verifier")?;
-        config.with_webpki_verifier(verifier)
+        Some(load_identity(cert_file, key_file)?)
     };
-
-    let cfg = if !cert_file.trim().is_empty() && !key_file.trim().is_empty() {
-        let (certs, key) = load_pem_cert_key(cert_file, key_file)?;
-        builder
-            .with_client_auth_cert(certs, key)
-            .context("load client certificate")?
-    } else {
-        builder.with_no_client_auth()
-    };
-
-    Ok(Arc::new(cfg))
+    Ok(Arc::new(ClientConfig {
+        identity,
+        roots: roots(ca_path)?,
+        ..Default::default()
+    }))
 }
 
-pub fn server_crypto_from_tls_files(
-    cert_file: &str,
-    key_file: &str,
-    ca_path: &str,
-) -> Result<quinn::crypto::rustls::QuicServerConfig> {
-    let mut cfg = (*new_server_tls_config(cert_file, key_file, ca_path)?).clone();
-    cfg.alpn_protocols = vec![ALPN_CRONEL.to_vec()];
-
-    quinn::crypto::rustls::QuicServerConfig::try_from(cfg)
-        .map_err(|e| anyhow::anyhow!("QuicServerConfig: {e}"))
-}
-
-pub fn client_crypto_from_tls_files(
-    cert_file: &str,
-    key_file: &str,
-    ca_path: &str,
-) -> Result<quinn::crypto::rustls::QuicClientConfig> {
-    let mut cfg = (*new_client_tls_config(cert_file, key_file, ca_path)?).clone();
-    cfg.alpn_protocols = vec![ALPN_CRONEL.to_vec()];
-    quinn::crypto::rustls::QuicClientConfig::try_from(cfg)
-        .map_err(|e| anyhow::anyhow!("QuicClientConfig: {e}"))
-}
-
-pub fn server_crypto(
-    certs: Vec<CertificateDer<'static>>,
-    key: PrivatePkcs8KeyDer<'static>,
-) -> Result<quinn::crypto::rustls::QuicServerConfig> {
-    install_ring_provider()?;
-    let mut cfg = ServerConfig::builder_with_provider(crate::tls_provider())
-        .with_safe_default_protocol_versions()?
-        .with_no_client_auth()
-        .with_single_cert(certs, key.into())
-        .context("build rustls ServerConfig")?;
-    cfg.alpn_protocols = vec![ALPN_CRONEL.to_vec()];
-    quinn::crypto::rustls::QuicServerConfig::try_from(cfg)
-        .map_err(|e| anyhow::anyhow!("QuicServerConfig: {e}"))
+pub async fn connect_tls_identified(
+    stream: DynStream,
+    config: Arc<ClientConfig>,
+    name: &str,
+) -> Result<(DynStream, Option<[u8; 32]>)> {
+    ensure!(
+        crate::core::tls::valid_server_name(name),
+        "invalid TLS server name"
+    );
+    let name = name.to_owned();
+    tls_stream::handshake(stream, move |r, w| {
+        let mut cfg = (*config).clone();
+        cfg.now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs()
+            .try_into()?;
+        TlsConnector::new(cfg)
+            .connect(&name, r, w)
+            .map_err(|e| anyhow::anyhow!("client TLS handshake: {e}"))
+    })
+    .await
 }
 
 pub async fn client_enable_tls(
     stream: DynStream,
-    tls_cfg: Arc<ClientConfig>,
-    server_name: &str,
+    config: Arc<ClientConfig>,
+    name: &str,
 ) -> Result<DynStream> {
-    let name = ServerName::try_from(server_name.to_owned())
-        .map_err(|e| anyhow::anyhow!("invalid tls serverName {server_name}: {e}"))?;
-    let connector = TlsConnector::from(tls_cfg);
-    let tls = connector
-        .connect(name, stream)
-        .await
-        .context("client TLS handshake")?;
-    Ok(boxed_stream(tls))
+    Ok(connect_tls_identified(stream, config, name).await?.0)
+}
+
+pub async fn accept_tls_identified(
+    stream: DynStream,
+    acceptor: Arc<TlsAcceptor>,
+) -> Result<(DynStream, Option<[u8; 32]>)> {
+    tls_stream::handshake(stream, move |r, w| {
+        acceptor
+            .accept(r, w)
+            .map_err(|e| anyhow::anyhow!("server TLS handshake: {e}"))
+    })
+    .await
+}
+
+pub async fn accept_tls(stream: DynStream, acceptor: Arc<TlsAcceptor>) -> Result<DynStream> {
+    Ok(accept_tls_identified(stream, acceptor).await?.0)
 }
 
 pub async fn check_and_enable_tls(
     mut stream: DynStream,
-    tls_cfg: Arc<ServerConfig>,
+    acceptor: Arc<TlsAcceptor>,
     force: bool,
 ) -> Result<DynStream> {
-    let mut first = [0u8; 1];
+    let first = stream.read_u8().await.context("peek TLS first byte")?;
+    let stream = boxed_stream(crate::core::tls::PrefixedStream::new(vec![first], stream));
+    if first == TLS_HANDSHAKE_TYPE {
+        accept_tls(stream, acceptor).await
+    } else {
+        ensure!(!force, "transport.tls.force=true requires a TLS handshake");
+        Ok(stream)
+    }
+}
 
-    stream
-        .read_exact(&mut first)
-        .await
-        .context("peek TLS first byte")?;
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::transport::WsByteStream;
+    use tokio::io::{AsyncWriteExt, duplex, split};
 
-    match first[0] {
-        TLS_HANDSHAKE_TYPE => {
-            let stream = PrefixedByteStream {
-                prefix: Some(first[0]),
-                inner: stream,
-            };
-            let acceptor = TlsAcceptor::from(tls_cfg);
-            let tls = acceptor
-                .accept(boxed_stream(stream))
+    type Pair = (DynStream, DynStream);
+
+    fn small_pipe() -> Pair {
+        let (a, b) = duplex(257);
+        (boxed_stream(a), boxed_stream(b))
+    }
+
+    fn websocket_pair((a, b): Pair) -> Pair {
+        (
+            WsByteStream::client(a).boxed(),
+            WsByteStream::server(b).boxed(),
+        )
+    }
+
+    async fn tls_pair((a, b): Pair) -> Result<Pair> {
+        let server = new_server_tls_config("", "", "")?;
+        let mut roots = RootStore::new();
+        roots.add_der(server.config().identity.cert_chain()[0].clone());
+        let client = Arc::new(ClientConfig {
+            roots,
+            ..Default::default()
+        });
+        tokio::try_join!(
+            client_enable_tls(a, client, "cronel-server"),
+            accept_tls(b, server)
+        )
+    }
+
+    async fn exchange_greeting((client, mut server): Pair) -> Result<()> {
+        let (mut reader, mut writer) = split(client);
+        server.write_all(b"hi").await?;
+        server.flush().await?;
+        let (started, waiting) = tokio::sync::oneshot::channel();
+        let sender = tokio::spawn(async move {
+            writer.write_all(&[42; 4096]).await?;
+            let _ = started.send(());
+            writer.flush().await
+        });
+        waiting.await?;
+        let mut greeting = [0; 2];
+        reader.read_exact(&mut greeting).await?;
+        assert_eq!(&greeting, b"hi");
+        let mut bytes = [0; 4096];
+        server.read_exact(&mut bytes).await?;
+        assert_eq!(bytes, [42; 4096]);
+        sender.await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reading_a_greeting_does_not_stall_a_separate_writer() -> Result<()> {
+        let wss = websocket_pair(tls_pair(small_pipe()).await?);
+        for (name, pair) in [
+            ("TLS", tls_pair(small_pipe()).await?),
+            ("WebSocket", websocket_pair(small_pipe())),
+            ("TLS over WSS", tls_pair(wss).await?),
+        ] {
+            tokio::time::timeout(std::time::Duration::from_secs(2), exchange_greeting(pair))
                 .await
-                .context("server TLS handshake")?;
-            Ok(boxed_stream(tls))
+                .with_context(|| format!("{name} writer stalled"))??;
         }
-        _ if force => {
-            bail!(
-                "transport.tls.force=true but first byte is 0x{:02x} (expected TLS handshake 0x16)",
-                first[0]
-            );
-        }
-        _ => Ok(boxed_stream(PrefixedByteStream {
-            prefix: Some(first[0]),
-            inner: stream,
-        })),
-    }
-}
-
-struct PrefixedByteStream {
-    prefix: Option<u8>,
-    inner: DynStream,
-}
-
-impl AsyncRead for PrefixedByteStream {
-    fn poll_read(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &mut tokio::io::ReadBuf<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        if let Some(b) = self.prefix.take() {
-            if buf.remaining() > 0 {
-                buf.put_slice(&[b]);
-                return std::task::Poll::Ready(Ok(()));
-            }
-            self.prefix = Some(b);
-        }
-        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
-    }
-}
-
-impl AsyncWrite for PrefixedByteStream {
-    fn poll_write(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &[u8],
-    ) -> std::task::Poll<Result<usize, std::io::Error>> {
-        std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+        Ok(())
     }
 
-    fn poll_flush(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Result<(), std::io::Error>> {
-        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
-    }
-
-    fn poll_shutdown(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Result<(), std::io::Error>> {
-        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    #[tokio::test]
+    async fn concurrent_tls_writes_make_progress_on_a_small_duplex_stream() -> Result<()> {
+        tokio::time::timeout(crate::core::net::HANDSHAKE_TIMEOUT, async {
+            let (one, two) = tls_pair(small_pipe()).await?;
+            let (mut ar, mut aw) = split(one);
+            let (mut br, mut bw) = split(two);
+            let left = vec![47; 65539];
+            let right = vec![51; 81929];
+            let mut from_a = vec![0; left.len()];
+            let mut from_b = vec![0; right.len()];
+            tokio::try_join!(
+                async {
+                    aw.write_all(&left).await?;
+                    aw.flush().await
+                },
+                async {
+                    bw.write_all(&right).await?;
+                    bw.flush().await
+                },
+                ar.read_exact(&mut from_b),
+                br.read_exact(&mut from_a),
+            )?;
+            assert_eq!(left, from_a);
+            assert_eq!(right, from_b);
+            Ok::<_, anyhow::Error>(())
+        })
+        .await?
     }
 }

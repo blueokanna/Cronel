@@ -5,8 +5,7 @@
 use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
-use core::net::{IpAddr, SocketAddr};
-use core::str::FromStr;
+use core::net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV6};
 
 use super::frame::{Codec, FrameError, FrameHeader, HEADER_LEN, MAX_FRAME_BODY};
 use nextjson::{NsonDeserialize, NsonSerialize};
@@ -170,16 +169,28 @@ pub struct UdpSocketAddr {
 }
 
 impl UdpSocketAddr {
+    #[cfg(feature = "runtime")]
+    pub(crate) const MAX_IP_TEXT_LEN: usize = 45 + 1 + 10;
+
     pub fn from_std(addr: SocketAddr) -> Self {
+        let ip = match addr {
+            SocketAddr::V6(v6) if v6.scope_id() != 0 => {
+                alloc::format!("{}%{}", v6.ip(), v6.scope_id())
+            }
+            _ => addr.ip().to_string(),
+        };
         Self {
-            ip: addr.ip().to_string(),
+            ip,
             port: addr.port(),
         }
     }
 
     pub fn to_std(&self) -> Option<SocketAddr> {
-        let ip = IpAddr::from_str(&self.ip).ok()?;
-        Some(SocketAddr::new(ip, self.port))
+        if let Some((ip, scope)) = self.ip.split_once('%') {
+            let ip = ip.parse::<Ipv6Addr>().ok()?;
+            return Some(SocketAddrV6::new(ip, self.port, 0, scope.parse().ok()?).into());
+        }
+        Some(SocketAddr::new(self.ip.parse::<IpAddr>().ok()?, self.port))
     }
 }
 
@@ -340,20 +351,54 @@ fn too_large(len: usize) -> FrameError {
     FrameError::TooLarge(u32::try_from(len).unwrap_or(u32::MAX))
 }
 
-struct JsonBody<'a> {
+struct FrameBody<'a> {
     buffer: &'a mut Vec<u8>,
     start: usize,
     rejected: Option<usize>,
+    depth: usize,
 }
-impl nextjson::Write for JsonBody<'_> {
-    fn write_all(&mut self, bytes: &[u8]) -> nextjson::Result<()> {
+
+impl FrameBody<'_> {
+    #[inline]
+    fn append(&mut self, bytes: &[u8]) -> Result<(), ()> {
         let len = (self.buffer.len() - self.start).saturating_add(bytes.len());
         if len > MAX_FRAME_BODY as usize {
             self.rejected = Some(len);
-            return Err(nextjson::Error::custom("frame exceeds size limit"));
+            return Err(());
         }
         self.buffer.extend_from_slice(bytes);
         Ok(())
+    }
+}
+
+impl nextjson::Write for FrameBody<'_> {
+    fn write_all(&mut self, bytes: &[u8]) -> nextjson::Result<()> {
+        self.append(bytes)
+            .map_err(|()| nextjson::Error::custom("frame exceeds size limit"))
+    }
+}
+
+impl rustbinary::EncodeWriter for FrameBody<'_> {
+    #[inline]
+    fn write_all(&mut self, bytes: &[u8]) -> rustbinary::Result<()> {
+        self.append(bytes)
+            .map_err(|()| rustbinary::Error::SizeLimit {
+                limit: MAX_FRAME_BODY.into(),
+            })
+    }
+
+    fn enter_container(&mut self) -> rustbinary::Result<()> {
+        if self.depth >= compact().base_config().depth_limit() {
+            return Err(rustbinary::Error::Custom(
+                "frame nesting limit exceeded".into(),
+            ));
+        }
+        self.depth += 1;
+        Ok(())
+    }
+
+    fn exit_container(&mut self) {
+        self.depth -= 1;
     }
 }
 
@@ -361,47 +406,23 @@ fn encode_value_into<T>(value: &T, codec: Codec, out: &mut Vec<u8>) -> Result<()
 where
     T: NsonSerialize + rustbinary::CompactEncode + ?Sized,
 {
-    match codec {
-        Codec::Json => {
-            let start = out.len();
-            let mut writer = JsonBody {
-                buffer: out,
-                start,
-                rejected: None,
-            };
-            nextjson::to_writer(&mut writer, value).map_err(|e| {
-                writer.buffer.truncate(start);
-                writer.rejected.map_or(FrameError::Json(e), too_large)
-            })
-        }
-        Codec::Binary => {
-            let compact = compact();
-            let start = out.len();
-            // A previous large batch can leave a lot of spare capacity. Limit
-            // speculative zero-filling and retry at the exact size when needed.
-            let mut capacity = out.capacity().saturating_sub(start).clamp(256, 4096);
-            loop {
-                out.resize(start + capacity, 0);
-                match compact.serialize_into_slice(&mut out[start..], value) {
-                    Ok(len) => {
-                        out.truncate(start + len);
-                        return Ok(());
-                    }
-                    Err(rustbinary::Error::BufferTooSmall { required, .. }) => {
-                        out.truncate(start);
-                        if required > MAX_FRAME_BODY as usize {
-                            return Err(too_large(required));
-                        }
-                        capacity = required;
-                    }
-                    Err(err) => {
-                        out.truncate(start);
-                        return Err(FrameError::Binary(alloc::format!("{err}")));
-                    }
-                }
-            }
-        }
-    }
+    let start = out.len();
+    let mut writer = FrameBody {
+        buffer: out,
+        start,
+        rejected: None,
+        depth: 0,
+    };
+    let result = match codec {
+        Codec::Json => nextjson::to_writer(&mut writer, value).map_err(FrameError::Json),
+        Codec::Binary => value
+            .encode_compact(&mut writer)
+            .map_err(|e| FrameError::Binary(e.to_string())),
+    };
+    result.map_err(|error| {
+        writer.buffer.truncate(start);
+        writer.rejected.map_or(error, too_large)
+    })
 }
 
 fn decode_value<'de, T>(body: &'de [u8], codec: Codec) -> Result<T, FrameError>

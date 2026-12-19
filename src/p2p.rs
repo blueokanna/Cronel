@@ -4,7 +4,7 @@ mod session;
 
 use anyhow::{Context, Result, bail, ensure};
 use cronel::core::{
-    config::{LogConfig, parse_config_toml},
+    config::{LogConfig, load_profile},
     logging,
     net::tune_tcp_stream,
 };
@@ -73,7 +73,7 @@ pub fn keygen(path: &Path) -> Result<PeerId> {
 
 impl Config {
     fn load(path: &Path) -> Result<(Self, Keypair)> {
-        let cfg: Self = parse_config_toml(&std::fs::read_to_string(path)?, path)?;
+        let cfg: Self = load_profile(path)?;
         ensure!(
             cfg.local.ip().is_loopback() && cfg.local.port() != 0,
             "local must be a loopback TCP address with a nonzero port"

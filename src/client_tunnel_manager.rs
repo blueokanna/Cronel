@@ -13,7 +13,6 @@ use anyhow::{Result, anyhow};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
 use tokio::io::AsyncWriteExt;
-use tokio::net::TcpStream;
 use tokio::sync::oneshot;
 
 struct TunnelEntry {
@@ -38,7 +37,7 @@ impl TunnelManager {
     pub fn from_config(cfg: &ClientConfig) -> Result<Self> {
         let mgr = Self {
             by_name: RwLock::new(HashMap::with_capacity(cfg.tunnels.len())),
-            udp_packet_size: cfg.udp_packet_size.max(512),
+            udp_packet_size: cfg.udp_packet_size,
             tcp_keepalive: cfg.transport.tcp_keepalive(),
         };
         for t in &cfg.tunnels {
@@ -125,17 +124,14 @@ impl TunnelManager {
                 entry.name
             ));
         }
-        let local_addr = crate::core::net::resolve_socket_addr(svc_host, svc_port)
+        let local = crate::core::net::connect_tcp_host(svc_host, svc_port)
             .await
             .map_err(|e| {
                 anyhow!(
-                    "resolve local service {svc_host}:{svc_port} for tunnel {}: {e}",
+                    "dial local {svc_host}:{svc_port} for tunnel {}: {e:#}",
                     entry.name
                 )
             })?;
-        let local = TcpStream::connect(local_addr)
-            .await
-            .map_err(|e| anyhow!("dial local {} for tunnel {}: {}", local_addr, entry.name, e))?;
         crate::core::net::tune_tcp_stream(&local, entry.tcp_keepalive);
         let mut local = local;
 
@@ -166,7 +162,7 @@ impl TunnelManager {
 
         tracing::debug!(
             tunnel = %entry.name,
-            %local_addr,
+            local_addr = ?local.peer_addr(),
             host = %svc_host,
             limited = entry.limiter.is_some(),
             "joining data <-> local"

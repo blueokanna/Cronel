@@ -74,6 +74,11 @@ impl Drop for RunGuard {
     }
 }
 
+/// Shared control of one client service. Clones refer to the same running client.
+///
+/// Dropping a handle does not stop a background service. Await [`Self::stop`]
+/// before releasing the last handle, or use [`Self::run_foreground`] to bind the
+/// service lifetime to a future.
 #[derive(Clone)]
 pub struct ClientHandle {
     inner: Arc<Inner>,
@@ -218,6 +223,7 @@ impl ClientHandle {
         }
     }
 
+    /// Runs the service until it stops or fails. Dropping the future aborts the service.
     pub async fn run_foreground(
         self,
         cfg: ClientConfig,
@@ -247,6 +253,7 @@ impl ClientHandle {
     ) -> Result<JoinHandle<Result<()>>> {
         cfg.prepare_runtime(&config_path);
         cfg.validate()?;
+        crate::core::net::validate_dns_environment()?;
         let runtime = tokio::runtime::Handle::try_current()?;
         let mut slot = self.inner.run.lock().unwrap_or_else(|e| e.into_inner());
         if slot.is_some() {
@@ -286,6 +293,14 @@ impl ClientHandle {
         Ok(join)
     }
 
+    /// Validates the profile and schedules the client on the current Tokio runtime.
+    /// Relative paths are resolved from `config_path`. Local control is disabled.
+    /// Check [`Self::status`] for connection progress after this returns.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on invalid configuration, a missing runtime, or a second
+    /// start before the previous service has stopped.
     pub fn start(&self, cfg: ClientConfig, config_path: PathBuf) -> Result<()> {
         self.start_with(cfg, config_path, StartOptions::default())
     }
@@ -407,6 +422,9 @@ impl ClientHandle {
         self.reload(cfg, path.to_path_buf()).await
     }
 
+    /// Requests shutdown and waits for cleanup. Concurrent callers wait for the
+    /// same run. After five seconds the service task is aborted and joined via
+    /// its completion signal. An already stopped client returns immediately.
     pub async fn stop(&self) {
         let (finished, abort) = {
             let mut slot = self.inner.run.lock().unwrap_or_else(|e| e.into_inner());

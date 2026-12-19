@@ -1,4 +1,4 @@
-//! RFC 4648 base64 (standard alphabet, padded).
+//! RFC 4648 Base64, unpadded Base64url and RFC 7468 text envelopes.
 
 use alloc::{string::String, vec::Vec};
 
@@ -9,6 +9,17 @@ pub fn encode(input: &[u8]) -> String {
     encode_with(input, STANDARD, true)
 }
 
+/// Encode DER with a fixed PEM label and 64-character lines.
+pub fn encode_pem(label: &str, der: &[u8]) -> String {
+    let mut output = alloc::format!("-----BEGIN {label}-----\n");
+    for line in der.chunks(48) {
+        output.push_str(&encode(line));
+        output.push('\n');
+    }
+    output.push_str(&alloc::format!("-----END {label}-----\n"));
+    output
+}
+
 pub fn encode_url(input: &[u8]) -> String {
     encode_with(input, URL_SAFE, false)
 }
@@ -16,16 +27,15 @@ pub fn encode_url(input: &[u8]) -> String {
 fn encode_with(input: &[u8], alphabet: &[u8; 64], padded: bool) -> String {
     let mut output = String::with_capacity(input.len().div_ceil(3).saturating_mul(4));
     let digit = |value: u8| char::from(alphabet[usize::from(value)]);
-    let mut groups = input.chunks_exact(3);
-    for chunk in &mut groups {
-        let (a, b, c) = (chunk[0], chunk[1], chunk[2]);
+    let (groups, tail) = input.as_chunks::<3>();
+    for &[a, b, c] in groups {
         output.push(digit(a >> 2));
         output.push(digit((a & 3) << 4 | b >> 4));
         output.push(digit((b & 15) << 2 | c >> 6));
         output.push(digit(c & 63));
     }
-    match groups.remainder() {
-        &[a, b] => {
+    match *tail {
+        [a, b] => {
             output.push(digit(a >> 2));
             output.push(digit((a & 3) << 4 | b >> 4));
             output.push(digit((b & 15) << 2));
@@ -33,7 +43,7 @@ fn encode_with(input: &[u8], alphabet: &[u8; 64], padded: bool) -> String {
                 output.push('=');
             }
         }
-        &[a] => {
+        [a] => {
             output.push(digit(a >> 2));
             output.push(digit((a & 3) << 4));
             if padded {
@@ -46,7 +56,7 @@ fn encode_with(input: &[u8], alphabet: &[u8; 64], padded: bool) -> String {
 }
 
 pub fn decode_url(input: &[u8]) -> Option<Vec<u8>> {
-    let mut output = Vec::with_capacity(input.len() / 4 * 3);
+    let mut output = Vec::with_capacity(input.len().div_ceil(4) * 3);
     let mut bits = 0;
     let mut accumulator = 0u16;
     for &byte in input {
@@ -71,14 +81,23 @@ fn digit(byte: u8, penultimate: u8, last: u8) -> Option<u8> {
     })
 }
 
+/// Retain the v1 payload format's tolerance for whitespace and unused bits.
 pub fn decode(input: &[u8]) -> Option<Vec<u8>> {
+    decode_standard(input, false)
+}
+
+/// For credentials and handshake fields, require exactly one canonical spelling.
+pub fn decode_canonical(input: &[u8]) -> Option<Vec<u8>> {
+    decode_standard(input, true)
+}
+
+fn decode_standard(input: &[u8], strict: bool) -> Option<Vec<u8>> {
     let standard_digit = |byte| digit(byte, b'+', b'/');
-    // The v1 decoder accepts ASCII whitespace and unused nonzero padding bits.
     let mut bytes = input
         .iter()
         .copied()
-        .filter(|byte| !byte.is_ascii_whitespace());
-    let mut output = Vec::new();
+        .filter(|byte| strict || !byte.is_ascii_whitespace());
+    let mut output = Vec::with_capacity(input.len() / 4 * 3);
     while let Some(a) = bytes.next() {
         let a = standard_digit(a)?;
         let b = standard_digit(bytes.next()?)?;
@@ -86,12 +105,13 @@ pub fn decode(input: &[u8]) -> Option<Vec<u8>> {
         let d = bytes.next()?;
         output.push(a << 2 | b >> 4);
         if c == b'=' {
-            return (d == b'=' && bytes.next().is_none()).then_some(output);
+            return (d == b'=' && (!strict || b & 15 == 0) && bytes.next().is_none())
+                .then_some(output);
         }
         let c = standard_digit(c)?;
         output.push(b << 4 | c >> 2);
         if d == b'=' {
-            return bytes.next().is_none().then_some(output);
+            return ((!strict || c & 3 == 0) && bytes.next().is_none()).then_some(output);
         }
         output.push(c << 6 | standard_digit(d)?);
     }
@@ -132,6 +152,20 @@ mod tests {
         }
         for encoded in [b"A".as_slice(), b"Zh", b"Zm9", b"Zg==", b" Zg", b"+///"] {
             assert!(decode_url(encoded).is_none());
+        }
+    }
+
+    #[test]
+    fn canonical_credentials_reject_alternate_encodings() {
+        for invalid in ["Zh==", "Zm9=", "Zg==\n", " Zm8=", "Zg", "Zg==Zg=="] {
+            assert!(decode_canonical(invalid.as_bytes()).is_none());
+        }
+        for n in 0..=255 {
+            let original: Vec<_> = (0..n).collect();
+            assert_eq!(
+                decode_canonical(encode(&original).as_bytes()),
+                Some(original)
+            );
         }
     }
 

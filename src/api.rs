@@ -131,8 +131,7 @@ fn parse_profile(path: &Path, source: String) -> Result<Profile> {
     if source.len() > MAX_PROFILE {
         bail!("Profile exceeds 2 MiB");
     }
-    let expanded = crate::core::config::expand_env_placeholders(&source)?;
-    let mut config: ClientConfig = crate::core::config::parse_config_toml(&expanded, path)?;
+    let mut config: ClientConfig = crate::core::config::parse_profile(&source, path, true)?;
     config.prepare_runtime(path);
     config.validate()?;
     if let Some(cf) = &config.cloudflare {
@@ -146,6 +145,7 @@ fn parse_profile(path: &Path, source: String) -> Result<Profile> {
             tunnels: Vec::new(),
         });
     }
+    let multiplex = config.uses_yamux();
     let tunnels = config
         .tunnels
         .into_iter()
@@ -171,7 +171,7 @@ fn parse_profile(path: &Path, source: String) -> Result<Profile> {
         server: config.server,
         transport: config.transport.protocol,
         tls: config.transport.tls.enable,
-        multiplex: config.transport.tcp_mux,
+        multiplex,
         tunnels,
     })
 }
@@ -373,9 +373,14 @@ pub async fn remove_certificate(id: String, profile_path: String) -> Result<()> 
     };
     let tls = &config.transport.tls;
     anyhow::ensure!(
-        ![&tls.cert_file, &tls.key_file, &tls.trusted_ca_file]
-            .into_iter()
-            .any(|p| in_use(p))
+        ![
+            &tls.cert_file,
+            &tls.key_file,
+            &tls.trusted_ca_file,
+            &config.transport.ws_trusted_ca_file
+        ]
+        .into_iter()
+        .any(|p| in_use(p))
             && !config
                 .tunnels
                 .iter()
@@ -423,6 +428,19 @@ pub fn cancel_issuance() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn editing_a_quic_tunnel_preserves_authenticated_fallback() {
+        let source = "server = '127.0.0.1:9527'\n[transport]\nprotocol = 'quic'\nfallbackProtocol = 'tcp'\ntcpMux = true\n[transport.tls]\nenable = true\n[[tunnels]]\nname = 'one'\nprotocol = 'tcp'\nservice = '127.0.0.1:8000'\nremotePort = 9000\n".to_owned();
+        let fragment = tunnel_source(source.clone(), 0).unwrap();
+        let edited = edit_tunnel(source, Some(0), Some(fragment.replace("9000", "9010"))).unwrap();
+        let profile = parse_profile(Path::new("cronel.toml"), edited).unwrap();
+        assert!(!profile.multiplex);
+        assert!(profile.tls);
+        assert!(profile.source.contains("fallbackProtocol = 'tcp'"));
+        assert!(profile.source.contains("tcpMux = true"));
+        assert_eq!(profile.tunnels[0].public_endpoint, "9010");
+    }
 
     #[test]
     fn edit_single_tunnel_preserves_other_tables_and_comments() {

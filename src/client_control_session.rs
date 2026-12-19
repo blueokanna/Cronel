@@ -1,4 +1,4 @@
-use crate::client::connector::{Connector, build_connector};
+use crate::client::connector::{Connector, ControlStream, open_control_stream};
 use crate::client::reload::{ReloadLevel, ReloadOutcome, TunnelChanges};
 use crate::client::tunnel::TunnelManager;
 use crate::core::VERSION;
@@ -6,7 +6,7 @@ use crate::core::auth;
 use crate::core::config::{ClientConfig, TunnelConfig};
 use crate::core::msg::{self, CloseTunnel, Codec, Login, Message, NewDataConn, NewTunnel, Ping};
 use crate::core::net::{HANDSHAKE_TIMEOUT, Heartbeat};
-use crate::core::transport::DynStream;
+use crate::core::transport::{DynStream, Protocol};
 use anyhow::{Result, anyhow};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -55,6 +55,7 @@ pub struct Control {
     writer: Mutex<CtrlWrite>,
     tunnels: TunnelManager,
     connector: Arc<dyn Connector>,
+    uses_yamux: bool,
     cancel: CancellationToken,
     data_tasks: Mutex<JoinSet<()>>,
     on_tunnel_remote: OnTunnelRemote,
@@ -89,19 +90,18 @@ impl Control {
         previous_session_id: String,
         address_attempt: usize,
         parent_cancel: CancellationToken,
-        on_connected: impl FnOnce(),
+        on_connected: impl FnOnce(Protocol),
         on_tunnel_remote: OnTunnelRemote,
         on_tunnel_removed: OnTunnelRemoved,
     ) -> Result<ActiveSession> {
         let cfg_snapshot = cfg.read().await.clone();
         let session_cancel = parent_cancel.child_token();
-        let (connector, stream, resp) = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
-            let connector = build_connector(&cfg_snapshot, address_attempt).await?;
-            let mut stream = connector.open().await?;
+        let (opened, resp) = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+            let mut opened = open_control_stream(&cfg_snapshot, address_attempt).await?;
             tracing::info!(
                 endpoint = %cfg_snapshot.server_endpoint(),
-                protocol = %cfg_snapshot.transport.protocol,
-                tcp_mux = cfg_snapshot.uses_yamux(),
+                protocol = opened.protocol.as_str(),
+                tcp_mux = cfg_snapshot.transport.uses_yamux(opened.protocol),
                 "control stream opened"
             );
 
@@ -128,8 +128,8 @@ impl Control {
                 "login identity"
             );
 
-            msg::write_msg(&mut stream, &Message::Login(login), Codec::Json).await?;
-            let resp = match msg::read_msg(&mut stream).await?.0 {
+            msg::write_msg(&mut opened.stream, &Message::Login(login), Codec::Json).await?;
+            let resp = match msg::read_msg(&mut opened.stream).await?.0 {
                 Message::LoginResp(r) => r,
                 other => {
                     return Err(anyhow!(
@@ -142,7 +142,7 @@ impl Control {
             if !resp.error.is_empty() {
                 return Err(LoginRejected { reason: resp.error }.into());
             }
-            Ok::<_, anyhow::Error>((connector, stream, resp))
+            Ok::<_, anyhow::Error>((opened, resp))
         })
         .await
         .map_err(|_| {
@@ -163,6 +163,11 @@ impl Control {
             "login ok"
         );
 
+        let ControlStream {
+            stream,
+            connector,
+            protocol,
+        } = opened;
         let (reader, writer) = tokio::io::split(stream);
         let ctl = Arc::new(Control {
             cfg: Arc::clone(&cfg),
@@ -171,6 +176,7 @@ impl Control {
             writer: Mutex::new(writer),
             tunnels: TunnelManager::from_config(&cfg_snapshot)?,
             connector,
+            uses_yamux: cfg_snapshot.transport.uses_yamux(protocol),
             cancel: session_cancel.clone(),
             data_tasks: Mutex::new(JoinSet::new()),
             on_tunnel_remote,
@@ -187,7 +193,7 @@ impl Control {
             ctl.send_registration(tunnel, build_new_tunnel_message(tunnel)?)
                 .await?;
         }
-        on_connected();
+        on_connected(protocol);
 
         let (done_tx, done_rx) = oneshot::channel();
         let session_id = resp.session_id.clone();
@@ -551,7 +557,7 @@ impl Control {
         if hb > 0 {
             return hb;
         }
-        if transport.tcp_mux {
+        if self.uses_yamux {
             let mux_ka = transport.mux_keepalive_secs;
             if mux_ka > 0 {
                 return mux_ka;
@@ -570,7 +576,7 @@ impl Control {
         if hb_to > 0 {
             return hb_to;
         }
-        if transport.heartbeat_interval <= 0 && transport.tcp_mux {
+        if transport.heartbeat_interval <= 0 && self.uses_yamux {
             let mux_ka = transport.mux_keepalive_secs;
             if mux_ka > 0 {
                 return mux_ka.saturating_mul(3);

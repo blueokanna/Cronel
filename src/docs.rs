@@ -26,6 +26,28 @@ fn files(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
 }
 
 fn build_readmes(dest: &Path) -> io::Result<()> {
+    let assets = dest.join("benches");
+    fs::create_dir_all(&assets)?;
+    for (name, bytes) in [
+        (
+            "tcp-loopback.svg",
+            include_bytes!("../benches/tcp-loopback.svg").as_slice(),
+        ),
+        (
+            "tcp-loopback-2026-12-19.json",
+            include_bytes!("../benches/tcp-loopback-2026-12-19.json").as_slice(),
+        ),
+        (
+            "tcp-optimization-2026-12-19.json",
+            include_bytes!("../benches/tcp-optimization-2026-12-19.json").as_slice(),
+        ),
+        (
+            "tcp_tunnel.md",
+            include_bytes!("../benches/tcp_tunnel.md").as_slice(),
+        ),
+    ] {
+        fs::write(assets.join(name), bytes)?;
+    }
     let languages = [
         ("en", "zh", "简体中文", include_str!("../README.md")),
         ("zh", "en", "English", include_str!("../README-zh.md")),
@@ -33,8 +55,11 @@ fn build_readmes(dest: &Path) -> io::Result<()> {
     for (lang, other, switch, source) in languages {
         let mut markup = String::new();
         let events = Parser::new_ext(source, Options::ENABLE_TABLES).map(|mut event| {
-            if let Event::Start(Tag::Link { dest_url, .. }) = &mut event {
+            if let Event::Start(Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. }) =
+                &mut event
+            {
                 match dest_url.as_ref() {
+                    path if path.starts_with("benches/") => *dest_url = format!("../{path}").into(),
                     "README.md" | "README-zh.md" => {
                         *dest_url = format!("../{other}/index.html").into()
                     }
@@ -190,6 +215,8 @@ impl Handler for Preview {
         let mime = match path.extension().and_then(|s| s.to_str()) {
             Some("html") => "text/html; charset=utf-8",
             Some("png") => "image/png",
+            Some("svg") => "image/svg+xml",
+            Some("json") => "application/json",
             Some("ico") => "image/x-icon",
             _ => return missing(),
         };

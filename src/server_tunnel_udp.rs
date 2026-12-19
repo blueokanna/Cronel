@@ -1,7 +1,7 @@
 use crate::control::Control;
 use crate::control::DataConn;
 use crate::metrics::MemMetrics;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use cronel::core::limit::{BandwidthLimiter, maybe_limit};
 use cronel::core::msg::{self, FrameWriter, Message, UdpPacket};
 use cronel::core::udp::{
@@ -15,7 +15,6 @@ use tokio::net::UdpSocket;
 use tokio::sync::{Mutex, Notify, mpsc};
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
-use tokio_util::task::AbortOnDropHandle;
 
 pub struct UdpTunnel {
     pub name: String,
@@ -35,7 +34,7 @@ impl UdpTunnel {
         limiter: Option<Arc<BandwidthLimiter>>,
         packet_size: usize,
     ) -> Result<Self> {
-        let addr = format!("{bind_addr}:{remote_port}");
+        let addr = super::format_local_addr(&bind_addr, remote_port.into());
         let udp = Arc::new(UdpSocket::bind(&addr).await?);
         tracing::info!(%addr, tunnel = %name, "udp tunnel listening");
 
@@ -110,11 +109,6 @@ impl Drop for UdpTunnel {
     }
 }
 
-async fn abort_wait(h: AbortOnDropHandle<()>) {
-    h.abort();
-    let _ = h.await;
-}
-
 /// Frames coalesced into a single write, see `client::tunnel::udp`.
 const WRITE_BATCH: usize = 64;
 
@@ -127,8 +121,6 @@ async fn data_conn_loop(
     closed: Arc<AtomicBool>,
     notify: Arc<Notify>,
 ) {
-    let mut batch = Vec::new();
-
     while !closed.load(Ordering::SeqCst) {
         let Some(control) = control.upgrade() else {
             return;
@@ -164,93 +156,71 @@ async fn data_conn_loop(
             }
         };
 
-        let DataConn { stream, codec } = data;
-        let data = maybe_limit(stream, limiter.clone());
-        let (reader, writer) = tokio::io::split(data);
-        let mut frames = FrameWriter::new(writer);
-        tracing::info!(
-            tunnel = %tunnel_name,
-            "udp data conn established"
-        );
-        let metrics = Arc::clone(&control.metrics);
-        let _guard = metrics.track_connection(&tunnel_name, "udp");
-
-        let (fail_tx, mut fail_rx) = mpsc::channel::<()>(1);
-        let read_tx_r = read_tx.clone();
-        let fail_r = fail_tx.clone();
-        let name_r = tunnel_name.clone();
-        let metrics_r = Arc::clone(&metrics);
-        let mut reader_task = Some(AbortOnDropHandle::new(tokio::spawn(async move {
-            data_reader(reader, read_tx_r, fail_r, name_r, metrics_r).await;
-        })));
-
-        let reconnect = loop {
-            tokio::select! {
-                _ = notify.notified() => {
-                    if let Some(h) = reader_task.take() {
-                        abort_wait(h).await;
-                    }
-                    return;
-                }
-                _ = fail_rx.recv() => {
-                    if let Some(h) = reader_task.take() {
-                        abort_wait(h).await;
-                    }
-                    break true;
-                }
-                queued = send_rx.recv_many(&mut batch, WRITE_BATCH) => {
-                    if queued == 0 {
-                        if let Some(h) = reader_task.take() {
-                            abort_wait(h).await;
-                        }
-                        return;
-                    }
-                    let nbytes: u64 = batch.iter().map(|p| p.content.len() as u64).sum();
-                    tracing::trace!(
-                        tunnel = %tunnel_name,
-                        packets = queued,
-                        len = nbytes,
-                        "udp packets to data"
-                    );
-                    let written = frames.write_batch(&batch, codec).await;
-                    batch.clear();
-                    if let Err(e) = written {
-                        tracing::warn!(tunnel = %tunnel_name, error = %e, "udp data write error");
-                        if let Some(h) = reader_task.take() {
-                            abort_wait(h).await;
-                        }
-                        break true;
-                    }
-                    metrics.record_traffic(&tunnel_name, nbytes, 0);
-                }
-            }
+        let data = DataConn {
+            stream: maybe_limit(data.stream, limiter.clone()),
+            ..data
         };
-
-        if reconnect {
-            tracing::info!(tunnel = %tunnel_name, "udp data conn lost; reconnecting");
+        tracing::info!(tunnel = %tunnel_name, "udp data conn established");
+        let _guard = control.metrics.track_connection(&tunnel_name, "udp");
+        tokio::select! {
+            _ = notify.notified() => return,
+            result = data_session(data, &tunnel_name, &mut send_rx, &read_tx, &control.metrics) => match result {
+                Ok(()) => return,
+                Err(e) => tracing::warn!(tunnel = %tunnel_name, error = %e, "udp data conn lost; reconnecting"),
+            }
         }
     }
 }
 
-async fn data_reader<R: AsyncRead + Unpin + Send + 'static>(
+async fn data_session(
+    data: DataConn,
+    tunnel_name: &str,
+    send_rx: &mut mpsc::Receiver<UdpPacket>,
+    read_tx: &mpsc::Sender<UdpPacket>,
+    metrics: &MemMetrics,
+) -> Result<()> {
+    let (reader, writer) = tokio::io::split(data.stream);
+    let write = async {
+        // A partial batch belongs to this stream and must never be replayed.
+        let mut batch = Vec::new();
+        let mut frames = FrameWriter::new(writer);
+        while send_rx.recv_many(&mut batch, WRITE_BATCH).await != 0 {
+            let nbytes: u64 = batch.iter().map(|p| p.content.len() as u64).sum();
+            tracing::trace!(tunnel = %tunnel_name, packets = batch.len(), len = nbytes, "udp packets to data");
+            frames
+                .write_udp_batch(&batch, data.codec)
+                .await
+                .context("udp data write")?;
+            batch.clear();
+            metrics.record_traffic(tunnel_name, nbytes, 0);
+        }
+        Ok(())
+    };
+    tokio::select! {
+        result = data_reader(reader, read_tx, tunnel_name, metrics) => result,
+        result = write => result,
+    }
+}
+
+async fn data_reader<R: AsyncRead + Unpin>(
     mut reader: R,
-    read_tx: mpsc::Sender<UdpPacket>,
-    fail_tx: mpsc::Sender<()>,
-    tunnel_name: String,
-    metrics: Arc<MemMetrics>,
-) {
+    read_tx: &mpsc::Sender<UdpPacket>,
+    tunnel_name: &str,
+    metrics: &MemMetrics,
+) -> Result<()> {
     let mut body = Vec::with_capacity(2 * 1024);
     loop {
-        match timeout(
+        let (message, _) = timeout(
             SERVER_DATA_READ_DEADLINE,
             msg::read_udp_msg_into(&mut reader, &mut body),
         )
         .await
-        {
-            Ok(Ok((Message::Ping(_), _))) => {
+        .context("udp data read deadline exceeded")??;
+        match message {
+            Message::Ping(_) => {
                 tracing::trace!(tunnel = %tunnel_name, "udp data ping");
             }
-            Ok(Ok((Message::UdpPacket(pkt), _))) => {
+            Message::UdpPacket(pkt) => {
                 if !valid_packet(&pkt) {
                     continue;
                 }
@@ -260,26 +230,51 @@ async fn data_reader<R: AsyncRead + Unpin + Send + 'static>(
                     len = nbytes,
                     "udp packet from data"
                 );
-                metrics.record_traffic(&tunnel_name, 0, nbytes);
+                metrics.record_traffic(tunnel_name, 0, nbytes);
                 let _ = read_tx.try_send(pkt);
             }
-            Ok(Ok((other, _))) => {
+            other => {
                 tracing::debug!(
                     tunnel = %tunnel_name,
                     ty = other.type_byte(),
                     "udp data unexpected message"
                 );
             }
-            Ok(Err(e)) => {
-                tracing::warn!(tunnel = %tunnel_name, error = %e, "udp data read error");
-                let _ = fail_tx.send(()).await;
-                return;
-            }
-            Err(_) => {
-                tracing::warn!(tunnel = %tunnel_name, "udp data read deadline exceeded");
-                let _ = fail_tx.send(()).await;
-                return;
-            }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cronel::core::transport::boxed_stream;
+    use tokio::io::{AsyncReadExt, duplex};
+
+    #[tokio::test(start_paused = true)]
+    async fn read_deadline_interrupts_a_partial_batch_without_replaying_it() {
+        let (stream, mut peer) = duplex(1);
+        let data = DataConn {
+            stream: boxed_stream(stream),
+            codec: msg::Codec::Binary,
+        };
+        let (tx, mut rx) = mpsc::channel(2);
+        let (replies, _rx) = mpsc::channel(1);
+        let metrics = MemMetrics::new();
+        let packet = |n| UdpPacket::new(vec![n], Some("127.0.0.1:9000".parse().unwrap()));
+        tx.send(packet(1)).await.unwrap();
+        let session = data_session(data, "test", &mut rx, &replies, &metrics);
+        let visitor = async {
+            peer.read_u8().await.unwrap();
+            tx.send(packet(2)).await.unwrap();
+        };
+        let (failed, ()) = timeout(SERVER_DATA_READ_DEADLINE + Duration::from_secs(1), async {
+            tokio::join!(session, visitor)
+        })
+        .await
+        .expect("stalled write masked the read deadline");
+        assert!(failed.unwrap_err().is::<tokio::time::error::Elapsed>());
+        assert_eq!(metrics.server_snapshot().total_traffic_in, 0);
+        assert_eq!(rx.try_recv().unwrap().content, [2]);
+        assert!(rx.try_recv().is_err());
     }
 }

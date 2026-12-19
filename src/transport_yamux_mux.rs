@@ -12,6 +12,8 @@ const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 fn yamux_config() -> yamux::Config {
     let mut cfg = yamux::Config::default();
     cfg.set_max_num_streams(MAX_NUM_STREAMS);
+    // Allow a full bulk relay buffer to fit in one frame.
+    cfg.set_split_send_size(32 * 1024);
     cfg.set_max_connection_receive_window(Some(256 * 1024 * MAX_NUM_STREAMS));
     cfg
 }
@@ -47,6 +49,10 @@ impl YamuxClient {
 
         rx.await
             .map_err(|_| anyhow!("yamux open_stream cancelled"))?
+    }
+
+    pub async fn closed(&self) {
+        self.open_tx.closed().await;
     }
 
     pub fn close(&self) {
@@ -130,5 +136,65 @@ pub async fn serve_yamux_session(
             }
             None => return Ok(()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
+
+    #[tokio::test]
+    async fn forwards_after_half_close_and_sibling_stream_reset() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let (client_io, server_io) = duplex(1024);
+            let client = YamuxClient::start(boxed_stream(client_io));
+            let (tx, mut incoming) = mpsc::unbounded_channel();
+            let server = tokio::spawn(serve_yamux_session(
+                boxed_stream(server_io),
+                move |stream| {
+                    tx.send(stream).unwrap();
+                },
+            ));
+
+            let mut cancelled = client.open_stream().await.unwrap();
+            cancelled.write_all(b"x").await.unwrap();
+            let mut interrupted = incoming.recv().await.unwrap();
+            assert_eq!(interrupted.read_u8().await.unwrap(), b'x');
+
+            let mut visitor = client.open_stream().await.unwrap();
+            let (mut backend, relay) = duplex(1024);
+            let request: Vec<u8> = (0..300_003).map(|i| (i % 251) as u8).collect();
+            let response: Vec<u8> = (0..96_005).map(|i| (i % 241) as u8).collect();
+            drop(cancelled);
+
+            let (_, _, _, counts) = tokio::join!(
+                async { assert_eq!(interrupted.read(&mut [0]).await.unwrap(), 0) },
+                async {
+                    visitor.write_all(&request).await.unwrap();
+                    visitor.shutdown().await.unwrap();
+                    let mut received = Vec::new();
+                    visitor.read_to_end(&mut received).await.unwrap();
+                    assert_eq!(received, response);
+                },
+                async {
+                    let mut received = Vec::new();
+                    backend.read_to_end(&mut received).await.unwrap();
+                    assert_eq!(received, request);
+                    backend.write_all(&response).await.unwrap();
+                    backend.shutdown().await.unwrap();
+                },
+                async {
+                    crate::core::io::join(incoming.recv().await.unwrap(), relay)
+                        .await
+                        .unwrap()
+                },
+            );
+            assert_eq!(counts, (request.len() as u64, response.len() as u64));
+            client.close();
+            server.await.unwrap().unwrap();
+        })
+        .await
+        .unwrap();
     }
 }

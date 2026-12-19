@@ -25,7 +25,7 @@ impl TcpTunnel {
         control: Arc<Control>,
         limiter: Option<Arc<BandwidthLimiter>>,
     ) -> Result<Self> {
-        let addr = format!("{bind_addr}:{remote_port}");
+        let addr = super::format_local_addr(&bind_addr, remote_port.into());
         let listener = TcpListener::bind(&addr).await?;
         tracing::info!(%addr, tunnel = %name, "tcp tunnel listening");
 

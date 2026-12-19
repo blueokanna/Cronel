@@ -1,3 +1,27 @@
+//! Embed a tunnel client in an application with the `runtime` feature.
+//!
+//! Load the profile before starting the service. [`ClientHandle::start`] schedules
+//! it on the current Tokio runtime and returns before the server accepts the
+//! login. Use [`ClientHandle::status`] and [`ClientHandle::last_error`] to track
+//! progress. Call [`ClientHandle::stop`] before shutting down the runtime.
+//!
+//! ```rust,no_run
+//! use cronel::client::{ClientConfig, ClientHandle};
+//! use std::path::PathBuf;
+//!
+//! #[tokio::main]
+//! async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+//!     let path = PathBuf::from("cronel.toml");
+//!     let config = ClientConfig::load(&path)?;
+//!     let client = ClientHandle::new();
+//!     client.start(config, path)?;
+//!     let signal = tokio::signal::ctrl_c().await;
+//!     client.stop().await;
+//!     signal?;
+//!     Ok(())
+//! }
+//! ```
+
 #[path = "client_connector.rs"]
 mod connector;
 #[path = "client_control.rs"]

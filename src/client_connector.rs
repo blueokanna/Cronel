@@ -6,9 +6,13 @@ use crate::core::transport::{
 };
 use anyhow::Result;
 use async_trait::async_trait;
-use rustls::ClientConfig as RustlsClientConfig;
+use courierust::courierust_tls::ClientConfig as TlsClientConfig;
+use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
+
+const UDP_DIAL_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[async_trait]
 pub trait Connector: Send + Sync {
@@ -18,7 +22,7 @@ pub trait Connector: Send + Sync {
 }
 
 struct TlsDialOpts {
-    identity: Option<(Arc<RustlsClientConfig>, String)>,
+    identity: Option<(Arc<TlsClientConfig>, String)>,
 }
 
 impl TlsDialOpts {
@@ -43,12 +47,80 @@ impl TlsDialOpts {
     }
 }
 
-pub async fn build_connector(
+pub(super) struct ControlStream {
+    pub connector: Arc<dyn Connector>,
+    pub stream: DynStream,
+    pub protocol: Protocol,
+}
+
+// Only select a transport before Login. The winning connector owns every data
+// stream for this session. The caller's handshake deadline covers both dials.
+pub(super) async fn open_control_stream(
     cfg: &ClientConfig,
+    address_attempt: usize,
+) -> Result<ControlStream> {
+    let (primary, fallback) = cfg.control_protocols()?;
+    let dial = open_transport(cfg, primary, address_attempt);
+    let Some(fallback) = fallback else {
+        return dial.await;
+    };
+    let reason = match tokio::time::timeout(UDP_DIAL_TIMEOUT, dial).await {
+        Ok(Ok(opened)) => return Ok(opened),
+        Ok(Err(error)) if !udp_unavailable(&error) => return Err(error),
+        Ok(Err(_)) => "UDP unavailable",
+        Err(_) => "UDP dial timed out",
+    };
+    tracing::warn!(
+        primary = primary.as_str(),
+        fallback = fallback.as_str(),
+        reason,
+        "trying control transport fallback"
+    );
+    open_transport(cfg, fallback, address_attempt).await
+}
+
+fn udp_unavailable(error: &anyhow::Error) -> bool {
+    // QUIC also carries TLS alerts as transport errors. Allow only explicit
+    // reachability failures and timeouts, never peer or certificate errors.
+    let cause = error.root_cause();
+    matches!(cause.downcast_ref(), Some(quinn::ConnectionError::TimedOut))
+        || matches!(
+            cause.downcast_ref(),
+            Some(kcp_tokio::KcpError::Timeout { .. })
+        )
+        || cause.downcast_ref::<std::io::Error>().is_some_and(|e| {
+            matches!(
+                e.kind(),
+                ErrorKind::ConnectionRefused
+                    | ErrorKind::NetworkDown
+                    | ErrorKind::NetworkUnreachable
+                    | ErrorKind::HostUnreachable
+                    | ErrorKind::TimedOut
+            )
+        })
+}
+
+async fn open_transport(
+    cfg: &ClientConfig,
+    protocol: Protocol,
+    address_attempt: usize,
+) -> Result<ControlStream> {
+    let connector = build_connector(cfg, protocol, address_attempt).await?;
+    let stream = connector.open().await?;
+    Ok(ControlStream {
+        connector,
+        stream,
+        protocol,
+    })
+}
+
+async fn build_connector(
+    cfg: &ClientConfig,
+    protocol: Protocol,
     address_attempt: usize,
 ) -> Result<Arc<dyn Connector>> {
     let keepalive = cfg.transport.tcp_keepalive();
-    match cfg.protocol()? {
+    match protocol {
         Protocol::Tcp => {
             let tls = TlsDialOpts::from_config(cfg)?;
             if cfg.transport.tcp_mux {
@@ -161,11 +233,7 @@ async fn dial_kcp_tls(addr: SocketAddr, tls: &TlsDialOpts) -> Result<DynStream> 
 
 async fn resolve_udp_addr(cfg: &ClientConfig, attempt: usize) -> Result<SocketAddr> {
     let port = cfg.server_port()?;
-    let mut addresses: Vec<_> = crate::core::net::resolve_host(&cfg.server_host()?)
-        .await?
-        .into_iter()
-        .map(|ip| SocketAddr::new(ip, port))
-        .collect();
+    let mut addresses = crate::core::net::resolve_socket_addrs(&cfg.server_host()?, port).await?;
     // Stable ordering prevents a rotating DNS answer from repeating a failed IP.
     addresses.sort_unstable();
     addresses.dedup();
@@ -211,7 +279,7 @@ struct WebsocketConnector {
     endpoint: String,
     port: u16,
     ws_path: String,
-    edge_tls: Option<(String, Arc<RustlsClientConfig>)>,
+    edge_tls: Option<(String, Arc<TlsClientConfig>)>,
     access: Option<CloudflareAccess>,
     header_env: std::collections::BTreeMap<String, String>,
     tls: TlsDialOpts,

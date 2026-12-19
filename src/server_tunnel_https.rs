@@ -136,7 +136,7 @@ pub async fn run_https_gw_listener(
     keepalive: cronel::core::net::TcpKeepaliveConfig,
     shutdown: Arc<Notify>,
 ) -> Result<()> {
-    let addr = format!("{bind_addr}:{port}");
+    let addr = super::format_local_addr(&bind_addr, port.into());
     let listener = TcpListener::bind(&addr).await?;
     tracing::info!(%addr, "https gateway listener ready");
 
@@ -171,7 +171,11 @@ async fn handle_https_ingress(
     peer: std::net::SocketAddr,
 ) -> Result<()> {
     let mut ingress = prepare_ingress(stream, peer);
-    let (sni, prefix) = peek_client_hello_sni(&mut ingress.stream).await?;
+    let (sni, prefix) = tokio::time::timeout(
+        cronel::core::net::HANDSHAKE_TIMEOUT,
+        peek_client_hello_sni(&mut ingress.stream),
+    )
+    .await??;
     let Some(route) = gw.lookup(&sni) else {
         tracing::debug!(
             peer = %ingress.peer,

@@ -6,6 +6,8 @@ mod control;
 mod dashboard;
 #[path = "server_metrics.rs"]
 mod metrics;
+#[path = "server_overlay.rs"]
+mod overlay;
 #[path = "server_service.rs"]
 mod service;
 #[path = "server_tunnel.rs"]
@@ -25,12 +27,16 @@ use cronel::core::logging;
 struct Args {
     #[arg(short, long, value_name = "FILE")]
     config: Option<String>,
+    #[command(flatten)]
+    overlay: overlay::Options,
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
-    let (cfg, config_src) = load_server_config(&args)?;
+    cronel::core::net::validate_dns_environment()?;
+    let (mut cfg, config_src) = load_server_config(&args)?;
+    args.overlay.apply(&mut cfg).await?;
     let _guard = logging::init(&cfg.log)?;
 
     match config_src {

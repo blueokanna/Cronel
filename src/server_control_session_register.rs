@@ -171,7 +171,7 @@ impl Control {
         let bind_addr = self.cfg.proxy_addr.clone();
         let remote_port = np.remote_port as u16;
         let name = np.tunnel_name.clone();
-        let packet_size = self.cfg.udp_packet_size.max(512);
+        let packet_size = self.cfg.udp_packet_size;
         let owner = self.claim_name(&name).await?;
         self.claim_port(&self.udp_ports, remote_port, &name, &owner)?;
 

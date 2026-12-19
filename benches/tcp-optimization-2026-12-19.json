@@ -1,0 +1,941 @@
+{
+  "base_revision": "75967508ac6df3ed1cc0b0ac18ea2d24f4a9f06a",
+  "cronel": {
+    "version": "0.0.1",
+    "build": "Rust 1.100.1, release, locked, cli",
+    "optimized_files": [
+      "src/io_join.rs",
+      "src/transport_yamux_mux.rs"
+    ]
+  },
+  "orbien": {
+    "version": "3.10.0",
+    "revision": "e1680857f1e0744b52821848b5d547833f6a6c42"
+  },
+  "frp": {
+    "version": "0.72.1",
+    "revision": "e5b06c767f624883bfde83313ff244100d73630b",
+    "measurements": null,
+    "reason": "Windows Defender blocked the frpc executable."
+  },
+  "runs": {
+    "confirmation-mux": {
+      "utc": "2026-12-19T06:17:41.595105+00:00",
+      "host": "Windows-11-10.0.26300-SP0",
+      "cpu": "Intel64 Family 6 Model 141 Stepping 1, GenuineIntel",
+      "logical_cpus": 16,
+      "python": "3.15.2",
+      "address": "127.0.0.1",
+      "tls": false,
+      "latency_payload_bytes": 64,
+      "settings": {
+        "variant": [
+          "before",
+          "adaptive",
+          "adaptive-small-write"
+        ],
+        "orbien": true,
+        "rounds": 4,
+        "samples": 3000,
+        "warmup_samples": 200,
+        "upload_mib": 512,
+        "warmup_mib": 16,
+        "idle_connections": 0,
+        "mux": "on",
+        "startup_timeout": 60,
+        "output": "confirmation-mux.json"
+      },
+      "variants": {
+        "before": {
+          "sha256": {
+            "cronel-server.exe": "1a603310039a870f9fe8be637e1aa169237d7c70c63cbb746dec447836f07da3",
+            "cronel.exe": "c15e5f459e832e0eb7540722e8a257ea3031bb4e1f4aa6200416b5956e4f0e8d"
+          },
+          "rounds": [
+            {
+              "rtt_us": {
+                "p50": 184.3,
+                "p95": 273.5,
+                "p99": 382.6
+              },
+              "upload_mib_s": 445.1686163081262
+            },
+            {
+              "rtt_us": {
+                "p50": 171.9,
+                "p95": 252.6,
+                "p99": 329.7
+              },
+              "upload_mib_s": 457.92816305605515
+            },
+            {
+              "rtt_us": {
+                "p50": 165.2,
+                "p95": 256.4,
+                "p99": 342.0
+              },
+              "upload_mib_s": 477.4444339070966
+            },
+            {
+              "rtt_us": {
+                "p50": 173.4,
+                "p95": 265.2,
+                "p99": 362.5
+              },
+              "upload_mib_s": 455.63503064501543
+            }
+          ],
+          "source_sha256": "2c0a1329472c2e29eac6bdccd7aeca63ddf6c499d8983b3f3f18818d0c0f0dd8",
+          "rtt_us": {
+            "p50": 174.2,
+            "p95": 262.1,
+            "p99": 357.9
+          },
+          "median_upload_mib_s": 456.78159685053527
+        },
+        "adaptive": {
+          "sha256": {
+            "cronel-server.exe": "8042447f70524b37a160aeb6813a8402e6bb4fd50a24be4598a85684c0baea89",
+            "cronel.exe": "d54044c3c386dabc3579a0063bee9556fa220002a431237ae09c179e5a07b3b0"
+          },
+          "rounds": [
+            {
+              "rtt_us": {
+                "p50": 164.9,
+                "p95": 252.7,
+                "p99": 355.1
+              },
+              "upload_mib_s": 596.1513539796538
+            },
+            {
+              "rtt_us": {
+                "p50": 157.8,
+                "p95": 244.2,
+                "p99": 329.6
+              },
+              "upload_mib_s": 604.8817025057107
+            },
+            {
+              "rtt_us": {
+                "p50": 185.0,
+                "p95": 274.3,
+                "p99": 392.5
+              },
+              "upload_mib_s": 537.4743492466331
+            },
+            {
+              "rtt_us": {
+                "p50": 163.7,
+                "p95": 248.1,
+                "p99": 303.0
+              },
+              "upload_mib_s": 516.314166279179
+            }
+          ],
+          "source_sha256": "cec94ef0c283f1d5fa09fbc83f0dd1b8609f610234e0d81155ea1950ad2c5d37",
+          "rtt_us": {
+            "p50": 167.9,
+            "p95": 256.2,
+            "p99": 340.9
+          },
+          "median_upload_mib_s": 566.8128516131435
+        },
+        "adaptive-small-write": {
+          "sha256": {
+            "cronel-server.exe": "f852341664600fc5ffc6e69ef1fdb20776f9a50a861484aef3d81c6420786229",
+            "cronel.exe": "faaa84b5117293b8e08ca030db06a3293f665bb4cd75933407812236bc660eb8"
+          },
+          "rounds": [
+            {
+              "rtt_us": {
+                "p50": 181.8,
+                "p95": 269.0,
+                "p99": 356.7
+              },
+              "upload_mib_s": 413.15204996041166
+            },
+            {
+              "rtt_us": {
+                "p50": 142.6,
+                "p95": 227.9,
+                "p99": 285.2
+              },
+              "upload_mib_s": 505.38706084751635
+            },
+            {
+              "rtt_us": {
+                "p50": 169.3,
+                "p95": 255.9,
+                "p99": 353.6
+              },
+              "upload_mib_s": 574.0242372765061
+            },
+            {
+              "rtt_us": {
+                "p50": 155.8,
+                "p95": 244.9,
+                "p99": 298.6
+              },
+              "upload_mib_s": 559.0722632566461
+            }
+          ],
+          "source_sha256": "ccc9de78e075ec2e5c3a46346d2f7e1f09a801e15bf1a336b022be00a2cca2f8",
+          "rtt_us": {
+            "p50": 163.2,
+            "p95": 251.8,
+            "p99": 327.4
+          },
+          "median_upload_mib_s": 532.2296620520813
+        },
+        "orbien": {
+          "sha256": {
+            "orbien-server.exe": "e4667ed073549f0a8b75ec344f37298584b84d3a9c9176ad59d092cdd79d5f92",
+            "orbien.exe": "e9df0ddb5c6f79586dfac2f28aa7c27b48c73e87648b949d1428bd9ac99a1764"
+          },
+          "rounds": [
+            {
+              "rtt_us": {
+                "p50": 164.0,
+                "p95": 242.0,
+                "p99": 326.5
+              },
+              "upload_mib_s": 540.1310514062344
+            },
+            {
+              "rtt_us": {
+                "p50": 167.0,
+                "p95": 251.1,
+                "p99": 344.8
+              },
+              "upload_mib_s": 499.31475875929254
+            },
+            {
+              "rtt_us": {
+                "p50": 163.3,
+                "p95": 246.0,
+                "p99": 327.5
+              },
+              "upload_mib_s": 486.61199251453894
+            },
+            {
+              "rtt_us": {
+                "p50": 170.8,
+                "p95": 258.1,
+                "p99": 408.4
+              },
+              "upload_mib_s": 502.36942736655493
+            }
+          ],
+          "rtt_us": {
+            "p50": 166.1,
+            "p95": 249.9,
+            "p99": 341.2
+          },
+          "median_upload_mib_s": 500.8420930629237
+        }
+      }
+    },
+    "adaptive-mux": {
+      "utc": "2026-12-19T06:11:12.973615+00:00",
+      "host": "Windows-11-10.0.26300-SP0",
+      "cpu": "Intel64 Family 6 Model 141 Stepping 1, GenuineIntel",
+      "logical_cpus": 16,
+      "python": "3.15.2",
+      "address": "127.0.0.1",
+      "tls": false,
+      "latency_payload_bytes": 64,
+      "settings": {
+        "variant": [
+          "before",
+          "adaptive"
+        ],
+        "orbien": true,
+        "rounds": 5,
+        "samples": 2000,
+        "warmup_samples": 200,
+        "upload_mib": 512,
+        "warmup_mib": 16,
+        "idle_connections": 0,
+        "mux": "on",
+        "startup_timeout": 60,
+        "output": "adaptive-mux.json"
+      },
+      "variants": {
+        "before": {
+          "sha256": {
+            "cronel-server.exe": "1a603310039a870f9fe8be637e1aa169237d7c70c63cbb746dec447836f07da3",
+            "cronel.exe": "c15e5f459e832e0eb7540722e8a257ea3031bb4e1f4aa6200416b5956e4f0e8d"
+          },
+          "rounds": [
+            {
+              "rtt_us": {
+                "p50": 215.9,
+                "p95": 419.2,
+                "p99": 2161.5
+              },
+              "upload_mib_s": 266.1820212968492
+            },
+            {
+              "rtt_us": {
+                "p50": 215.1,
+                "p95": 350.5,
+                "p99": 1125.4
+              },
+              "upload_mib_s": 255.081629608919
+            },
+            {
+              "rtt_us": {
+                "p50": 216.2,
+                "p95": 332.6,
+                "p99": 822.4
+              },
+              "upload_mib_s": 279.7689916835935
+            },
+            {
+              "rtt_us": {
+                "p50": 218.0,
+                "p95": 384.6,
+                "p99": 1084.0
+              },
+              "upload_mib_s": 336.0656829875347
+            },
+            {
+              "rtt_us": {
+                "p50": 200.2,
+                "p95": 304.7,
+                "p99": 455.9
+              },
+              "upload_mib_s": 383.14190580920206
+            }
+          ],
+          "source_sha256": "2c0a1329472c2e29eac6bdccd7aeca63ddf6c499d8983b3f3f18818d0c0f0dd8",
+          "rtt_us": {
+            "p50": 213.3,
+            "p95": 354.5,
+            "p99": 1101.9
+          },
+          "median_upload_mib_s": 279.7689916835935
+        },
+        "adaptive": {
+          "sha256": {
+            "cronel-server.exe": "8042447f70524b37a160aeb6813a8402e6bb4fd50a24be4598a85684c0baea89",
+            "cronel.exe": "d54044c3c386dabc3579a0063bee9556fa220002a431237ae09c179e5a07b3b0"
+          },
+          "rounds": [
+            {
+              "rtt_us": {
+                "p50": 220.0,
+                "p95": 439.5,
+                "p99": 1626.0
+              },
+              "upload_mib_s": 275.5909029595987
+            },
+            {
+              "rtt_us": {
+                "p50": 221.8,
+                "p95": 407.8,
+                "p99": 1702.8
+              },
+              "upload_mib_s": 298.5425351683981
+            },
+            {
+              "rtt_us": {
+                "p50": 204.8,
+                "p95": 328.1,
+                "p99": 829.9
+              },
+              "upload_mib_s": 270.9086445255289
+            },
+            {
+              "rtt_us": {
+                "p50": 212.9,
+                "p95": 378.1,
+                "p99": 1607.8
+              },
+              "upload_mib_s": 343.9874487579634
+            },
+            {
+              "rtt_us": {
+                "p50": 218.5,
+                "p95": 362.7,
+                "p99": 1335.8
+              },
+              "upload_mib_s": 376.0763993329051
+            }
+          ],
+          "source_sha256": "cec94ef0c283f1d5fa09fbc83f0dd1b8609f610234e0d81155ea1950ad2c5d37",
+          "rtt_us": {
+            "p50": 216.1,
+            "p95": 379.3,
+            "p99": 1483.8
+          },
+          "median_upload_mib_s": 298.5425351683981
+        },
+        "orbien": {
+          "sha256": {
+            "orbien-server.exe": "e4667ed073549f0a8b75ec344f37298584b84d3a9c9176ad59d092cdd79d5f92",
+            "orbien.exe": "e9df0ddb5c6f79586dfac2f28aa7c27b48c73e87648b949d1428bd9ac99a1764"
+          },
+          "rounds": [
+            {
+              "rtt_us": {
+                "p50": 215.0,
+                "p95": 366.1,
+                "p99": 1372.1
+              },
+              "upload_mib_s": 300.8502604205687
+            },
+            {
+              "rtt_us": {
+                "p50": 201.8,
+                "p95": 382.8,
+                "p99": 1864.0
+              },
+              "upload_mib_s": 313.83962243622295
+            },
+            {
+              "rtt_us": {
+                "p50": 208.3,
+                "p95": 326.7,
+                "p99": 570.5
+              },
+              "upload_mib_s": 360.09363559818166
+            },
+            {
+              "rtt_us": {
+                "p50": 213.2,
+                "p95": 392.0,
+                "p99": 1742.3
+              },
+              "upload_mib_s": 211.2274223360705
+            },
+            {
+              "rtt_us": {
+                "p50": 203.7,
+                "p95": 339.8,
+                "p99": 667.3
+              },
+              "upload_mib_s": 431.9343581257187
+            }
+          ],
+          "rtt_us": {
+            "p50": 209.3,
+            "p95": 353.9,
+            "p99": 1195.0
+          },
+          "median_upload_mib_s": 313.83962243622295
+        }
+      }
+    },
+    "adaptive-no-mux": {
+      "utc": "2026-12-19T06:13:14.364402+00:00",
+      "host": "Windows-11-10.0.26300-SP0",
+      "cpu": "Intel64 Family 6 Model 141 Stepping 1, GenuineIntel",
+      "logical_cpus": 16,
+      "python": "3.15.2",
+      "address": "127.0.0.1",
+      "tls": false,
+      "latency_payload_bytes": 64,
+      "settings": {
+        "variant": [
+          "before",
+          "adaptive"
+        ],
+        "orbien": false,
+        "rounds": 5,
+        "samples": 1000,
+        "warmup_samples": 200,
+        "upload_mib": 512,
+        "warmup_mib": 16,
+        "idle_connections": 0,
+        "mux": "off",
+        "startup_timeout": 60,
+        "output": "adaptive-no-mux.json"
+      },
+      "variants": {
+        "before": {
+          "sha256": {
+            "cronel-server.exe": "1a603310039a870f9fe8be637e1aa169237d7c70c63cbb746dec447836f07da3",
+            "cronel.exe": "c15e5f459e832e0eb7540722e8a257ea3031bb4e1f4aa6200416b5956e4f0e8d"
+          },
+          "rounds": [
+            {
+              "rtt_us": {
+                "p50": 143.3,
+                "p95": 238.2,
+                "p99": 355.6
+              },
+              "upload_mib_s": 420.9182561948562
+            },
+            {
+              "rtt_us": {
+                "p50": 143.5,
+                "p95": 240.9,
+                "p99": 346.4
+              },
+              "upload_mib_s": 520.9035438227911
+            },
+            {
+              "rtt_us": {
+                "p50": 163.3,
+                "p95": 267.2,
+                "p99": 400.1
+              },
+              "upload_mib_s": 475.55238149109266
+            },
+            {
+              "rtt_us": {
+                "p50": 156.6,
+                "p95": 251.3,
+                "p99": 409.2
+              },
+              "upload_mib_s": 343.27252560011846
+            },
+            {
+              "rtt_us": {
+                "p50": 146.0,
+                "p95": 218.3,
+                "p99": 289.0
+              },
+              "upload_mib_s": 481.9445861620908
+            }
+          ],
+          "source_sha256": "2c0a1329472c2e29eac6bdccd7aeca63ddf6c499d8983b3f3f18818d0c0f0dd8",
+          "rtt_us": {
+            "p50": 149.8,
+            "p95": 246.8,
+            "p99": 369.9
+          },
+          "median_upload_mib_s": 475.55238149109266
+        },
+        "adaptive": {
+          "sha256": {
+            "cronel-server.exe": "8042447f70524b37a160aeb6813a8402e6bb4fd50a24be4598a85684c0baea89",
+            "cronel.exe": "d54044c3c386dabc3579a0063bee9556fa220002a431237ae09c179e5a07b3b0"
+          },
+          "rounds": [
+            {
+              "rtt_us": {
+                "p50": 135.2,
+                "p95": 219.2,
+                "p99": 263.8
+              },
+              "upload_mib_s": 539.6018202287026
+            },
+            {
+              "rtt_us": {
+                "p50": 157.1,
+                "p95": 287.7,
+                "p99": 799.8
+              },
+              "upload_mib_s": 659.2340601517603
+            },
+            {
+              "rtt_us": {
+                "p50": 166.9,
+                "p95": 265.3,
+                "p99": 511.9
+              },
+              "upload_mib_s": 419.48793468310674
+            },
+            {
+              "rtt_us": {
+                "p50": 168.0,
+                "p95": 258.4,
+                "p99": 451.7
+              },
+              "upload_mib_s": 342.9316462882438
+            },
+            {
+              "rtt_us": {
+                "p50": 143.9,
+                "p95": 214.0,
+                "p99": 252.8
+              },
+              "upload_mib_s": 589.9961995947924
+            }
+          ],
+          "source_sha256": "cec94ef0c283f1d5fa09fbc83f0dd1b8609f610234e0d81155ea1950ad2c5d37",
+          "rtt_us": {
+            "p50": 154.8,
+            "p95": 243.6,
+            "p99": 411.5
+          },
+          "median_upload_mib_s": 539.6018202287026
+        }
+      }
+    },
+    "adaptive-memory": {
+      "utc": "2026-12-19T06:13:35.395462+00:00",
+      "host": "Windows-11-10.0.26300-SP0",
+      "cpu": "Intel64 Family 6 Model 141 Stepping 1, GenuineIntel",
+      "logical_cpus": 16,
+      "python": "3.15.2",
+      "address": "127.0.0.1",
+      "tls": false,
+      "latency_payload_bytes": 64,
+      "settings": {
+        "variant": [
+          "before",
+          "adaptive"
+        ],
+        "orbien": true,
+        "rounds": 3,
+        "samples": 100,
+        "warmup_samples": 50,
+        "upload_mib": 16,
+        "warmup_mib": 4,
+        "idle_connections": 64,
+        "mux": "on",
+        "startup_timeout": 60,
+        "output": "adaptive-memory.json"
+      },
+      "variants": {
+        "before": {
+          "sha256": {
+            "cronel-server.exe": "1a603310039a870f9fe8be637e1aa169237d7c70c63cbb746dec447836f07da3",
+            "cronel.exe": "c15e5f459e832e0eb7540722e8a257ea3031bb4e1f4aa6200416b5956e4f0e8d"
+          },
+          "rounds": [
+            {
+              "rtt_us": {
+                "p50": 167.0,
+                "p95": 240.7,
+                "p99": 320.7
+              },
+              "upload_mib_s": 355.0915692384174,
+              "memory_bytes": {
+                "without_idle": {
+                  "server": {
+                    "private_commit": 2588672,
+                    "working_set": 9879552
+                  },
+                  "client": {
+                    "private_commit": 2932736,
+                    "working_set": 9469952
+                  }
+                },
+                "with_idle": {
+                  "server": {
+                    "private_commit": 5021696,
+                    "working_set": 12083200
+                  },
+                  "client": {
+                    "private_commit": 5136384,
+                    "working_set": 11669504
+                  }
+                }
+              }
+            },
+            {
+              "rtt_us": {
+                "p50": 141.2,
+                "p95": 216.7,
+                "p99": 286.8
+              },
+              "upload_mib_s": 415.11862014570664,
+              "memory_bytes": {
+                "without_idle": {
+                  "server": {
+                    "private_commit": 2801664,
+                    "working_set": 9871360
+                  },
+                  "client": {
+                    "private_commit": 2908160,
+                    "working_set": 9506816
+                  }
+                },
+                "with_idle": {
+                  "server": {
+                    "private_commit": 5013504,
+                    "working_set": 12058624
+                  },
+                  "client": {
+                    "private_commit": 5128192,
+                    "working_set": 11681792
+                  }
+                }
+              }
+            },
+            {
+              "rtt_us": {
+                "p50": 208.2,
+                "p95": 285.8,
+                "p99": 326.8
+              },
+              "upload_mib_s": 341.991416015458,
+              "memory_bytes": {
+                "without_idle": {
+                  "server": {
+                    "private_commit": 2772992,
+                    "working_set": 9953280
+                  },
+                  "client": {
+                    "private_commit": 3211264,
+                    "working_set": 9637888
+                  }
+                },
+                "with_idle": {
+                  "server": {
+                    "private_commit": 5009408,
+                    "working_set": 12046336
+                  },
+                  "client": {
+                    "private_commit": 5140480,
+                    "working_set": 11661312
+                  }
+                }
+              }
+            }
+          ],
+          "source_sha256": "2c0a1329472c2e29eac6bdccd7aeca63ddf6c499d8983b3f3f18818d0c0f0dd8",
+          "rtt_us": {
+            "p50": 168.8,
+            "p95": 259.8,
+            "p99": 320.7
+          },
+          "median_upload_mib_s": 355.0915692384174,
+          "median_memory_mib": {
+            "private_commit": {
+              "without_idle": 5.4453125,
+              "with_idle": 9.6796875
+            },
+            "working_set": {
+              "without_idle": 18.48046875,
+              "with_idle": 22.640625
+            }
+          }
+        },
+        "adaptive": {
+          "sha256": {
+            "cronel-server.exe": "8042447f70524b37a160aeb6813a8402e6bb4fd50a24be4598a85684c0baea89",
+            "cronel.exe": "d54044c3c386dabc3579a0063bee9556fa220002a431237ae09c179e5a07b3b0"
+          },
+          "rounds": [
+            {
+              "rtt_us": {
+                "p50": 165.9,
+                "p95": 224.0,
+                "p99": 291.1
+              },
+              "upload_mib_s": 366.7420015861592,
+              "memory_bytes": {
+                "without_idle": {
+                  "server": {
+                    "private_commit": 2625536,
+                    "working_set": 9572352
+                  },
+                  "client": {
+                    "private_commit": 2695168,
+                    "working_set": 9236480
+                  }
+                },
+                "with_idle": {
+                  "server": {
+                    "private_commit": 3223552,
+                    "working_set": 10485760
+                  },
+                  "client": {
+                    "private_commit": 3215360,
+                    "working_set": 10076160
+                  }
+                }
+              }
+            },
+            {
+              "rtt_us": {
+                "p50": 176.6,
+                "p95": 243.6,
+                "p99": 293.4
+              },
+              "upload_mib_s": 454.1790146586277,
+              "memory_bytes": {
+                "without_idle": {
+                  "server": {
+                    "private_commit": 2310144,
+                    "working_set": 9564160
+                  },
+                  "client": {
+                    "private_commit": 2695168,
+                    "working_set": 9220096
+                  }
+                },
+                "with_idle": {
+                  "server": {
+                    "private_commit": 3190784,
+                    "working_set": 10444800
+                  },
+                  "client": {
+                    "private_commit": 3244032,
+                    "working_set": 10108928
+                  }
+                }
+              }
+            },
+            {
+              "rtt_us": {
+                "p50": 176.1,
+                "p95": 233.8,
+                "p99": 268.5
+              },
+              "upload_mib_s": 445.1232574119977,
+              "memory_bytes": {
+                "without_idle": {
+                  "server": {
+                    "private_commit": 2592768,
+                    "working_set": 9531392
+                  },
+                  "client": {
+                    "private_commit": 2674688,
+                    "working_set": 9228288
+                  }
+                },
+                "with_idle": {
+                  "server": {
+                    "private_commit": 3190784,
+                    "working_set": 10440704
+                  },
+                  "client": {
+                    "private_commit": 3280896,
+                    "working_set": 10149888
+                  }
+                }
+              }
+            }
+          ],
+          "source_sha256": "cec94ef0c283f1d5fa09fbc83f0dd1b8609f610234e0d81155ea1950ad2c5d37",
+          "rtt_us": {
+            "p50": 173.4,
+            "p95": 242.0,
+            "p99": 293.4
+          },
+          "median_upload_mib_s": 445.1232574119977,
+          "median_memory_mib": {
+            "private_commit": {
+              "without_idle": 5.0234375,
+              "with_idle": 6.140625
+            },
+            "working_set": {
+              "without_idle": 17.9140625,
+              "with_idle": 19.609375
+            }
+          }
+        },
+        "orbien": {
+          "sha256": {
+            "orbien-server.exe": "e4667ed073549f0a8b75ec344f37298584b84d3a9c9176ad59d092cdd79d5f92",
+            "orbien.exe": "e9df0ddb5c6f79586dfac2f28aa7c27b48c73e87648b949d1428bd9ac99a1764"
+          },
+          "rounds": [
+            {
+              "rtt_us": {
+                "p50": 139.8,
+                "p95": 208.0,
+                "p99": 215.0
+              },
+              "upload_mib_s": 534.5556839974074,
+              "memory_bytes": {
+                "without_idle": {
+                  "server": {
+                    "private_commit": 2465792,
+                    "working_set": 8609792
+                  },
+                  "client": {
+                    "private_commit": 2215936,
+                    "working_set": 7901184
+                  }
+                },
+                "with_idle": {
+                  "server": {
+                    "private_commit": 36806656,
+                    "working_set": 42397696
+                  },
+                  "client": {
+                    "private_commit": 36610048,
+                    "working_set": 41771008
+                  }
+                }
+              }
+            },
+            {
+              "rtt_us": {
+                "p50": 134.0,
+                "p95": 244.3,
+                "p99": 358.7
+              },
+              "upload_mib_s": 381.0585329722804,
+              "memory_bytes": {
+                "without_idle": {
+                  "server": {
+                    "private_commit": 2191360,
+                    "working_set": 8347648
+                  },
+                  "client": {
+                    "private_commit": 2842624,
+                    "working_set": 8495104
+                  }
+                },
+                "with_idle": {
+                  "server": {
+                    "private_commit": 36356096,
+                    "working_set": 42147840
+                  },
+                  "client": {
+                    "private_commit": 36474880,
+                    "working_set": 41811968
+                  }
+                }
+              }
+            },
+            {
+              "rtt_us": {
+                "p50": 178.4,
+                "p95": 249.8,
+                "p99": 285.5
+              },
+              "upload_mib_s": 494.44980098395513,
+              "memory_bytes": {
+                "without_idle": {
+                  "server": {
+                    "private_commit": 3661824,
+                    "working_set": 9023488
+                  },
+                  "client": {
+                    "private_commit": 2953216,
+                    "working_set": 8572928
+                  }
+                },
+                "with_idle": {
+                  "server": {
+                    "private_commit": 37367808,
+                    "working_set": 42823680
+                  },
+                  "client": {
+                    "private_commit": 36589568,
+                    "working_set": 41779200
+                  }
+                }
+              }
+            }
+          ],
+          "rtt_us": {
+            "p50": 156.7,
+            "p95": 242.9,
+            "p99": 356.1
+          },
+          "median_upload_mib_s": 494.44980098395513,
+          "median_memory_mib": {
+            "private_commit": {
+              "without_idle": 4.80078125,
+              "with_idle": 70.015625
+            },
+            "working_set": {
+              "without_idle": 16.0625,
+              "with_idle": 80.26953125
+            }
+          }
+        }
+      }
+    }
+  }
+}

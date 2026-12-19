@@ -192,7 +192,7 @@ pub fn parse_basic_auth(header_value: &str) -> Option<(String, String)> {
     {
         return None;
     }
-    let decoded = cronel::proto::base64::decode(value[PREFIX.len()..].trim().as_bytes())?;
+    let decoded = cronel::proto::base64::decode_canonical(value[PREFIX.len()..].trim().as_bytes())?;
     let text = String::from_utf8(decoded).ok()?;
     let (user, pass) = text.split_once(':')?;
     Some((user.to_string(), pass.to_string()))

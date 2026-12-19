@@ -101,8 +101,7 @@ impl Config {
         }
         ensure!(token.len() <= 16384, "Cloudflare token exceeds 16 KiB");
         fn decode_token(encoded: &str) -> Option<Vec<u8>> {
-            let decoded = base64::decode(encoded.as_bytes())?;
-            (!decoded.is_empty() && base64::encode(&decoded) == encoded).then_some(decoded)
+            base64::decode_canonical(encoded.as_bytes()).filter(|decoded| !decoded.is_empty())
         }
 
         let invalid = || {

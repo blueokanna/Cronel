@@ -1,15 +1,15 @@
 use super::{ConnectionInfo, Plugin, PluginContext};
 use crate::core::config::PluginConfig;
 use crate::core::transport::DynStream;
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Result, bail};
 use async_trait::async_trait;
 use fast_socks5::{
-    ReplyError, Socks5Command,
-    server::{DnsResolveHelper, Socks5ServerProtocol, SocksServerError, run_tcp_proxy},
+    ReplyError, Socks5Command, server::Socks5ServerProtocol, util::target_addr::TargetAddr,
 };
-use std::time::Duration;
+use std::{io::ErrorKind, time::Duration};
+use tokio::{net::TcpStream, time::timeout};
 
-const RELAY_TIMEOUT_SECS: u64 = 30;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub struct Socks5Plugin {
     tunnel_name: String,
@@ -33,43 +33,53 @@ impl Socks5Plugin {
     }
 
     async fn serve(&self, stream: DynStream) -> Result<()> {
-        let timeout = Duration::from_secs(RELAY_TIMEOUT_SECS);
-        let expected_user = self.username.clone();
-        let expected_pass = self.password.clone();
-        let (proto, cmd, target_addr) =
-            Socks5ServerProtocol::accept_password_auth(stream, move |user, pass| {
-                user == expected_user && pass == expected_pass
+        let (proto, cmd, target) = timeout(CONNECT_TIMEOUT, async {
+            Socks5ServerProtocol::accept_password_auth(stream, |user, pass| {
+                user == self.username && pass == self.password
             })
-            .await
-            .map_err(map_server_err)?
+            .await?
             .0
             .read_command()
             .await
-            .map_err(map_server_err)?
-            .resolve_dns()
-            .await
-            .map_err(map_server_err)?;
+        })
+        .await??;
+        if cmd != Socks5Command::TCPConnect {
+            proto.reply_error(&ReplyError::CommandNotSupported).await?;
+            bail!("socks5 unsupported command {cmd:?}");
+        }
 
-        match cmd {
-            Socks5Command::TCPConnect => {
-                tracing::debug!(
-                    tunnel = %self.tunnel_name,
-                    target = %target_addr,
-                    "socks5 relay starting"
-                );
-                if let Err(e) = run_tcp_proxy(proto, &target_addr, timeout, false).await {
-                    tracing::debug!(
-                        tunnel = %self.tunnel_name,
-                        error = %e,
-                        "socks5 relay ended"
-                    );
+        let result = timeout(CONNECT_TIMEOUT, async {
+            match &target {
+                TargetAddr::Ip(addr) => Ok(TcpStream::connect(addr).await?),
+                TargetAddr::Domain(host, port) => {
+                    crate::core::net::connect_tcp_host(host, *port).await
                 }
             }
-            _ => {
-                let _ = proto.reply_error(&ReplyError::CommandNotSupported).await;
-                return Err(anyhow!("socks5 unsupported command {:?}", cmd));
+        })
+        .await;
+        let remote = match result {
+            Ok(Ok(stream)) => stream,
+            Ok(Err(error)) => {
+                let reply = match error
+                    .downcast_ref::<std::io::Error>()
+                    .map(std::io::Error::kind)
+                {
+                    Some(ErrorKind::ConnectionRefused) => ReplyError::ConnectionRefused,
+                    Some(ErrorKind::NetworkUnreachable) => ReplyError::NetworkUnreachable,
+                    Some(ErrorKind::TimedOut) => ReplyError::ConnectionTimeout,
+                    _ => ReplyError::HostUnreachable,
+                };
+                proto.reply_error(&reply).await?;
+                return Err(error);
             }
-        }
+            Err(error) => {
+                proto.reply_error(&ReplyError::ConnectionTimeout).await?;
+                return Err(error.into());
+            }
+        };
+        tracing::debug!(tunnel = %self.tunnel_name, %target, "socks5 relay starting");
+        let stream = proto.reply_success(remote.local_addr()?).await?;
+        crate::core::io::join(stream, remote).await?;
         Ok(())
     }
 }
@@ -92,8 +102,4 @@ fn required_credentials(cfg: &PluginConfig) -> Result<(String, String)> {
         bail!("socks5 plugin requires username and password");
     }
     Ok((user.to_string(), pass.to_string()))
-}
-
-fn map_server_err(err: SocksServerError) -> anyhow::Error {
-    anyhow::Error::new(err)
 }

@@ -16,8 +16,7 @@ use core::fmt;
 
 use crate::proto::msg::Message;
 
-/// Upper bound for one control-plane body. Matches the pre-4.0 limit so a
-/// misbehaving peer cannot make the server allocate without bound.
+/// Maximum encoded payload size, excluding the five-byte frame header.
 pub const MAX_FRAME_BODY: u32 = 4 * 1024 * 1024;
 
 /// Marks a `rustbinary` body.
@@ -112,6 +111,29 @@ impl FrameHeader {
 }
 
 impl Message {
+    /// Decodes the first complete frame and advances `input` past it.
+    ///
+    /// Returns `Ok(None)` if the header or payload is incomplete. Incomplete
+    /// frames and errors leave `input` untouched. At EOF, a nonempty remainder
+    /// after `Ok(None)` indicates a truncated frame.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FrameError`] immediately for an invalid header, including a
+    /// length above [`MAX_FRAME_BODY`], or if the complete payload is invalid.
+    pub fn decode_frame(input: &mut &[u8]) -> Result<Option<(Self, Codec)>, FrameError> {
+        let Some((raw, rest)) = input.split_first_chunk::<HEADER_LEN>() else {
+            return Ok(None);
+        };
+        let header = FrameHeader::decode(*raw)?;
+        let Some((body, remainder)) = rest.split_at_checked(header.len as usize) else {
+            return Ok(None);
+        };
+        let message = Self::decode_body(header.type_byte, body, header.codec)?;
+        *input = remainder;
+        Ok(Some((message, header.codec)))
+    }
+
     /// Encodes the message and returns a complete frame.
     pub fn encode_frame(&self, codec: Codec) -> Result<Vec<u8>, FrameError> {
         let mut frame = Vec::with_capacity(HEADER_LEN + 64);
@@ -196,38 +218,75 @@ mod tests {
 
         let mut buffer = Vec::new();
         first.encode_frame_into(Codec::Binary, &mut buffer).unwrap();
-        second
-            .encode_frame_into(Codec::Binary, &mut buffer)
-            .unwrap();
+        second.encode_frame_into(Codec::Json, &mut buffer).unwrap();
 
-        let mut cursor = 0usize;
-        let mut decoded = Vec::new();
-        while cursor < buffer.len() {
-            let raw: [u8; HEADER_LEN] = buffer[cursor..cursor + HEADER_LEN].try_into().unwrap();
-            let header = FrameHeader::decode(raw).unwrap();
-            cursor += HEADER_LEN;
-            let end = cursor + header.len as usize;
-            decoded.push(
-                Message::decode_body(header.type_byte, &buffer[cursor..end], header.codec).unwrap(),
-            );
-            cursor = end;
+        let mut input = buffer.as_slice();
+        let (Message::UdpPacket(packet), Codec::Binary) =
+            Message::decode_frame(&mut input).unwrap().unwrap()
+        else {
+            panic!("expected a binary datagram");
+        };
+        assert_eq!(packet.content, [1, 2, 3]);
+        let (Message::Ping(ping), Codec::Json) =
+            Message::decode_frame(&mut input).unwrap().unwrap()
+        else {
+            panic!("expected a JSON ping");
+        };
+        assert_eq!(ping.timestamp, 7);
+        assert!(input.is_empty());
+    }
+
+    #[test]
+    fn incomplete_or_invalid_frames_preserve_input() {
+        for codec in [Codec::Json, Codec::Binary] {
+            let frame = Message::Ping(Ping::default()).encode_frame(codec).unwrap();
+            for end in 0..frame.len() {
+                let mut input = &frame[..end];
+                assert!(Message::decode_frame(&mut input).unwrap().is_none());
+                assert_eq!(input, &frame[..end]);
+            }
+            let mut invalid = [frame[0], 1, 0, 0, 0, 0xff];
+            for tag in [frame[0], 0] {
+                invalid[0] = tag;
+                let mut input = invalid.as_slice();
+                assert!(Message::decode_frame(&mut input).is_err());
+                assert_eq!(input, invalid);
+            }
         }
-        assert_eq!(decoded.len(), 2);
-        assert_eq!(format!("{:?}", decoded[0]), format!("{first:?}"));
-        assert_eq!(format!("{:?}", decoded[1]), format!("{second:?}"));
     }
 
     #[test]
     fn oversized_body_rejected() {
         let raw = [b'A', 0xff, 0xff, 0xff, 0xff];
-        assert!(FrameHeader::decode(raw).is_err());
-        let msg = Message::KickOut(crate::proto::msg::KickOut {
-            reason: "a".repeat(MAX_FRAME_BODY as usize + 1),
-        });
+        let mut input = raw.as_slice();
+        assert!(matches!(
+            Message::decode_frame(&mut input),
+            Err(FrameError::TooLarge(u32::MAX))
+        ));
+        assert_eq!(input, raw);
+        let prefix = Message::Ping(Ping::default())
+            .encode_frame(Codec::Binary)
+            .unwrap();
         for codec in [Codec::Json, Codec::Binary] {
-            let mut bytes = vec![7, 9];
-            assert!(msg.encode_frame_into(codec, &mut bytes).is_err());
-            assert_eq!(bytes, [7, 9]);
+            let kick = |len| {
+                Message::KickOut(crate::proto::msg::KickOut {
+                    reason: "a".repeat(len),
+                })
+            };
+            // A 64 KiB string uses the same binary length prefix width as a 4 MiB one.
+            let overhead = kick(65536).encode_body(codec).unwrap().len() - 65536;
+            let max = MAX_FRAME_BODY as usize - overhead;
+            let mut bytes = prefix.clone();
+            assert!(matches!(
+                kick(max + 1).encode_frame_into(codec, &mut bytes),
+                Err(FrameError::TooLarge(_))
+            ));
+            assert_eq!(bytes, prefix);
+            kick(max).encode_frame_into(codec, &mut bytes).unwrap();
+            assert_eq!(
+                bytes.len(),
+                prefix.len() + HEADER_LEN + MAX_FRAME_BODY as usize
+            );
         }
     }
 
@@ -253,6 +312,25 @@ mod tests {
         }
         for tag in 0..128 {
             assert_eq!(covered[tag as usize], Message::supports(tag));
+        }
+    }
+
+    #[test]
+    fn udp_address_keeps_the_ipv6_interface_scope_in_both_codecs() {
+        use core::net::SocketAddr;
+        let addr: SocketAddr = "[fe80::abcd%4294967295]:9000".parse().unwrap();
+        let message = Message::UdpPacket(UdpPacket::new(vec![1, 2], Some(addr)));
+        for codec in [Codec::Json, Codec::Binary] {
+            let frame = message.encode_frame(codec).unwrap();
+            let Some((Message::UdpPacket(packet), _)) =
+                Message::decode_frame(&mut frame.as_slice()).unwrap()
+            else {
+                panic!("expected a UDP packet");
+            };
+            assert_eq!(
+                packet.remote_addr.and_then(|addr| addr.to_std()),
+                Some(addr)
+            );
         }
     }
 

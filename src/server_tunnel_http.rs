@@ -87,7 +87,7 @@ pub async fn run_http_gw_listener(
     keepalive: cronel::core::net::TcpKeepaliveConfig,
     shutdown: Arc<Notify>,
 ) -> Result<()> {
-    let addr = format!("{bind_addr}:{port}");
+    let addr = super::format_local_addr(&bind_addr, port.into());
     let listener = TcpListener::bind(&addr).await?;
     tracing::info!(%addr, "http gateway listener ready");
 

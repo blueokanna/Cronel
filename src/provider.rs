@@ -6,7 +6,11 @@ pub enum Provider {
     /// Start one named endpoint from an ngrok agent configuration (-c FILE).
     Ngrok { endpoint: String },
     /// Start frpc with its native configuration (-c FILE).
-    Frpc,
+    Frpc {
+        /// Ask the installed frpc to validate its configuration and exit.
+        #[arg(long)]
+        verify: bool,
+    },
     /// Start NATAPP with its native config.ini (-c FILE).
     Natapp,
     /// Start the Sunny agent using its device authorization token from SUNNY_TOKEN.
@@ -17,7 +21,7 @@ impl Provider {
     pub fn run(&self, config: Option<&Path>, executable: Option<&Path>) -> Result<()> {
         let name = match self {
             Self::Ngrok { .. } => "ngrok",
-            Self::Frpc => "frpc",
+            Self::Frpc { .. } => "frpc",
             Self::Natapp => "natapp",
             Self::Sunny => "sunny",
         };
@@ -43,7 +47,10 @@ impl Provider {
                     .arg("--")
                     .arg(endpoint);
             }
-            Self::Frpc => {
+            Self::Frpc { verify } => {
+                if *verify {
+                    command.arg("verify");
+                }
                 command.arg("-c").arg(config_file(config)?);
             }
             Self::Natapp => {

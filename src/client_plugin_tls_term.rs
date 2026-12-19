@@ -4,14 +4,15 @@ use crate::core::net::TcpKeepaliveConfig;
 use crate::core::tls::load_or_generate_https_server_config;
 use anyhow::{Result, anyhow, bail};
 use async_trait::async_trait;
+use courierust::courierust_tls::TlsAcceptor;
+use std::sync::Arc;
 use tokio::io::AsyncWriteExt;
-use tokio::net::TcpStream;
-use tokio_rustls::TlsAcceptor;
 
 pub struct TlsTermPlugin {
-    local_addr: String,
+    local_host: String,
+    local_port: u16,
     host_header_rewrite: String,
-    acceptor: TlsAcceptor,
+    acceptor: Arc<TlsAcceptor>,
     tcp_keepalive: TcpKeepaliveConfig,
 }
 
@@ -22,13 +23,16 @@ impl TlsTermPlugin {
             bail!("tls-term requires plugin.service (e.g. \"127.0.0.1:8080\")");
         }
 
+        let (local_host, local_port) = crate::core::net::split_host_port(&local_addr, 0)?;
+        if local_host.is_empty() || local_port == 0 {
+            bail!("tls-term plugin.service requires a host and nonzero port");
+        }
         let cn = if ctx.cert_common_name.is_empty() {
             "localhost".to_string()
         } else {
             ctx.cert_common_name.clone()
         };
-        let tls_cfg = load_or_generate_https_server_config(&cfg.cert_file, &cfg.key_file, &cn)?;
-        let acceptor = TlsAcceptor::from(tls_cfg);
+        let acceptor = load_or_generate_https_server_config(&cfg.cert_file, &cfg.key_file, &cn)?;
 
         tracing::info!(
             tunnel = %ctx.name,
@@ -38,7 +42,8 @@ impl TlsTermPlugin {
         );
 
         Ok(Self {
-            local_addr,
+            local_host,
+            local_port,
             host_header_rewrite: cfg.host_header_rewrite.clone(),
             acceptor,
             tcp_keepalive: ctx.tcp_keepalive,
@@ -53,20 +58,26 @@ impl Plugin for TlsTermPlugin {
     }
 
     async fn handle(&self, conn: ConnectionInfo) -> Result<()> {
-        let tls = self
-            .acceptor
-            .accept(conn.stream)
+        let mut tls = crate::core::transport::accept_tls(conn.stream, self.acceptor.clone())
             .await
             .map_err(|e| anyhow!("tls-term TLS accept failed: {e}"))?;
 
-        let mut local = TcpStream::connect(&self.local_addr)
+        let mut local = crate::core::net::connect_tcp_host(&self.local_host, self.local_port)
             .await
-            .map_err(|e| anyhow!("tls-term dial {}: {e}", self.local_addr))?;
+            .map_err(|e| {
+                anyhow!(
+                    "tls-term dial {}:{}: {e:#}",
+                    self.local_host,
+                    self.local_port
+                )
+            })?;
         crate::core::net::tune_tcp_stream(&local, self.tcp_keepalive);
 
-        let (mut tls_r, mut tls_w) = tokio::io::split(tls);
-        let (mut headers, body_prefix, ()) =
-            crate::core::net::read_request_head(&mut tls_r, |_, _, _| Ok(())).await?;
+        let (mut headers, body_prefix, ()) = tokio::time::timeout(
+            crate::core::net::HANDSHAKE_TIMEOUT,
+            crate::core::net::read_request_head(&mut tls, |_, _, _| Ok(())),
+        )
+        .await??;
         crate::core::net::forward_request_headers(
             &mut headers,
             &self.host_header_rewrite,
@@ -80,16 +91,12 @@ impl Plugin for TlsTermPlugin {
         }
 
         tracing::debug!(
-            local = %self.local_addr,
+            local = ?local.peer_addr(),
             src = %format!("{}:{}", conn.src_addr, conn.src_port),
             "tls-term joining decrypted <-> local HTTP"
         );
 
-        let (mut local_r, mut local_w) = tokio::io::split(local);
-        let _ = tokio::try_join!(
-            async move { tokio::io::copy(&mut local_r, &mut tls_w).await },
-            async move { tokio::io::copy(&mut tls_r, &mut local_w).await },
-        );
+        crate::core::io::join(tls, local).await?;
         Ok(())
     }
 }

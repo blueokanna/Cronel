@@ -1,0 +1,155 @@
+{
+  "started_utc": "2026-12-19T05:46:38.429098+00:00",
+  "host": {
+    "platform": "Windows-11-10.0.26300-SP0",
+    "processor": "Intel64 Family 6 Model 141 Stepping 1, GenuineIntel",
+    "logical_cpus": 16,
+    "python": "3.15.2"
+  },
+  "settings": {
+    "address": "127.0.0.1",
+    "transport": "tcp",
+    "tls": false,
+    "tcp_mux": true,
+    "rounds": 5,
+    "latency_payload_bytes": 64,
+    "rtt_samples_per_round": 2000,
+    "rtt_warmup_per_round": 200,
+    "upload_mib": 256,
+    "upload_warmup_mib": 16
+  },
+  "products": {
+    "cronel": {
+      "version": "0.0.1",
+      "revision": "75967508ac6df3ed1cc0b0ac18ea2d24f4a9f06a+worktree:sha256:d0ffb989d11b6556ab4fcbd7df971208aba76f7411034692f736da8aa4a14d23",
+      "binary_sha256": {
+        "cronel-server.exe": "5d78357ebcc4b92ff9e555beb411bd7cca82f068e9da96a9dc6b37a8cbe6ba14",
+        "cronel.exe": "7a4e0a2b5b291ed868022e6ab19bb05df91afad75508f84bfd1ea3e25ed7b7ea"
+      },
+      "rounds": [
+        {
+          "round": 1,
+          "rtt_us": {
+            "p50": 205.4,
+            "p95": 332.2,
+            "p99": 657.1
+          },
+          "upload_seconds": 0.8004878,
+          "upload_mib_s": 319.805
+        },
+        {
+          "round": 2,
+          "rtt_us": {
+            "p50": 198.8,
+            "p95": 380.9,
+            "p99": 843.0
+          },
+          "upload_seconds": 0.9358907,
+          "upload_mib_s": 273.536
+        },
+        {
+          "round": 3,
+          "rtt_us": {
+            "p50": 204.3,
+            "p95": 297.9,
+            "p99": 583.8
+          },
+          "upload_seconds": 0.8026547,
+          "upload_mib_s": 318.942
+        },
+        {
+          "round": 4,
+          "rtt_us": {
+            "p50": 202.4,
+            "p95": 411.8,
+            "p99": 851.0
+          },
+          "upload_seconds": 0.8025292,
+          "upload_mib_s": 318.992
+        },
+        {
+          "round": 5,
+          "rtt_us": {
+            "p50": 209.9,
+            "p95": 365.0,
+            "p99": 627.0
+          },
+          "upload_seconds": 0.7925343,
+          "upload_mib_s": 323.014
+        }
+      ],
+      "rtt_us": {
+        "p50": 204.3,
+        "p95": 356.8,
+        "p99": 729.5
+      },
+      "median_upload_mib_s": 318.992
+    },
+    "orbien": {
+      "version": "3.10.0",
+      "revision": "e1680857f1e0744b52821848b5d547833f6a6c42",
+      "binary_sha256": {
+        "orbien-server.exe": "e4667ed073549f0a8b75ec344f37298584b84d3a9c9176ad59d092cdd79d5f92",
+        "orbien.exe": "e9df0ddb5c6f79586dfac2f28aa7c27b48c73e87648b949d1428bd9ac99a1764"
+      },
+      "rounds": [
+        {
+          "round": 1,
+          "rtt_us": {
+            "p50": 196.6,
+            "p95": 348.8,
+            "p99": 769.2
+          },
+          "upload_seconds": 0.7830532,
+          "upload_mib_s": 326.925
+        },
+        {
+          "round": 2,
+          "rtt_us": {
+            "p50": 197.0,
+            "p95": 339.4,
+            "p99": 643.0
+          },
+          "upload_seconds": 0.7032314,
+          "upload_mib_s": 364.034
+        },
+        {
+          "round": 3,
+          "rtt_us": {
+            "p50": 205.5,
+            "p95": 352.5,
+            "p99": 836.1
+          },
+          "upload_seconds": 0.6899939,
+          "upload_mib_s": 371.018
+        },
+        {
+          "round": 4,
+          "rtt_us": {
+            "p50": 186.8,
+            "p95": 287.9,
+            "p99": 609.9
+          },
+          "upload_seconds": 0.7184539,
+          "upload_mib_s": 356.321
+        },
+        {
+          "round": 5,
+          "rtt_us": {
+            "p50": 198.8,
+            "p95": 315.2,
+            "p99": 424.3
+          },
+          "upload_seconds": 0.5332929,
+          "upload_mib_s": 480.036
+        }
+      ],
+      "rtt_us": {
+        "p50": 196.9,
+        "p95": 328.4,
+        "p99": 672.1
+      },
+      "median_upload_mib_s": 364.034
+    }
+  }
+}

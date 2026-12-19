@@ -31,7 +31,7 @@ pub struct Service {
     pub(crate) auth_replay: Arc<ReplayCache>,
     http_gw: Option<Arc<HttpGw>>,
     https_gw: Option<Arc<HttpsGw>>,
-    tls_config: Arc<rustls::ServerConfig>,
+    tls_config: Arc<courierust::courierust_tls::TlsAcceptor>,
     pub(crate) metrics: Arc<MemMetrics>,
     pub(crate) tunnel_registry: Arc<TunnelRegistry>,
     tcp_ports: Arc<PortTable>,

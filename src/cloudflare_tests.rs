@@ -1,6 +1,6 @@
 use super::{proxy::Proxy, routes::Routes};
+use courierust::courierust_http::Method;
 use futures_util::io::AsyncReadExt as FuturesRead;
-use http::{HeaderMap, Method};
 use libcfd::{Body, Request};
 use std::{sync::Arc, time::Duration};
 use tokio::{
@@ -8,6 +8,15 @@ use tokio::{
     net::TcpListener,
 };
 use tokio_util::{compat::FuturesAsyncReadCompatExt, sync::CancellationToken, task::TaskTracker};
+
+fn empty_request() -> Request {
+    Request::new(
+        "GET".parse().unwrap(),
+        "/".parse().unwrap(),
+        Default::default(),
+        Body::empty(),
+    )
+}
 
 fn proxy(service: &str) -> Proxy {
     let source = nextjson::json!({"ingress":[{"service":service}]});
@@ -20,28 +29,31 @@ fn proxy(service: &str) -> Proxy {
 
 #[tokio::test]
 async fn https_checks_ca_and_server_name_and_supports_explicit_override() {
-    crate::core::transport::install_ring_provider().unwrap();
+    use crate::core::transport::{accept_tls, boxed_stream, new_server_tls_config};
+    use crate::proto::base64::encode_pem;
+
     let identity = rcgen::generate_simple_self_signed(vec!["origin.test".into()]).unwrap();
-    let ca = tempfile::NamedTempFile::new().unwrap();
-    std::fs::write(ca.path(), identity.cert.pem()).unwrap();
-    let tls = rustls::ServerConfig::builder_with_provider(crate::tls_provider())
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(
-            vec![identity.cert.der().clone()],
-            rustls::pki_types::PrivatePkcs8KeyDer::from(identity.signing_key.serialize_der())
-                .into(),
-        )
-        .unwrap();
-    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
+    let ca = tempfile::NamedTempFile::new_in(".").unwrap();
+    let key = tempfile::NamedTempFile::new_in(".").unwrap();
+    std::fs::write(ca.path(), encode_pem("CERTIFICATE", identity.cert.der())).unwrap();
+    std::fs::write(
+        key.path(),
+        encode_pem("PRIVATE KEY", &identity.signing_key.serialize_der()),
+    )
+    .unwrap();
+    let acceptor = new_server_tls_config(
+        ca.path().to_str().unwrap(),
+        key.path().to_str().unwrap(),
+        "",
+    )
+    .unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let service = format!("https://{}", listener.local_addr().unwrap());
     let origin = tokio::spawn(async move {
         let mut successes = 0;
         for _ in 0..4 {
             let (socket, _) = listener.accept().await.unwrap();
-            if let Ok(mut stream) = acceptor.accept(socket).await {
+            if let Ok(mut stream) = accept_tls(boxed_stream(socket), acceptor.clone()).await {
                 let request = head(&mut stream).await.to_lowercase();
                 assert!(request.contains("host: internal.test"));
                 stream
@@ -75,9 +87,9 @@ async fn https_checks_ca_and_server_name_and_supports_explicit_override() {
         let source = nextjson::json!({"ingress":[{"service":service,"originRequest":options}]});
         proxy.routes = Arc::new(Routes::parse(&nextjson::to_vec(&source).unwrap()).unwrap());
         let request = Request::new(
-            Method::GET,
+            "GET".parse().unwrap(),
             "https://web.example.com/".parse().unwrap(),
-            HeaderMap::new(),
+            Default::default(),
             Body::empty(),
         );
         let result = proxy.http(request).await;
@@ -158,9 +170,9 @@ async fn streams_chunked_response_before_origin_finishes() {
         stream.write_all(b"6\r\n world\r\n0\r\n\r\n").await.unwrap();
     });
     let request = Request::new(
-        Method::GET,
+        "GET".parse().unwrap(),
         "https://web.example.com/events?q=1".parse().unwrap(),
-        HeaderMap::new(),
+        Default::default(),
         Body::empty(),
     );
     let mut response = proxy.http(request).await.unwrap();
@@ -184,6 +196,64 @@ async fn streams_chunked_response_before_origin_finishes() {
 }
 
 #[tokio::test]
+async fn streams_unknown_upload_and_chunked_reply_concurrently() {
+    use tokio_util::compat::TokioAsyncReadCompatExt;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy = proxy(&format!("http://{}", listener.local_addr().unwrap()));
+    let _guard = proxy.cancel.clone().drop_guard();
+    let origin = async {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let request = head(&mut stream).await.to_lowercase();
+        assert!(request.contains("transfer-encoding: chunked\r\n"));
+        assert!(!request.contains("content-length") && !request.contains("x-local"));
+        stream
+            .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
+            .await
+            .unwrap();
+        let mut first = [0; 8];
+        stream.read_exact(&mut first).await.unwrap();
+        assert_eq!(&first, b"3\r\none\r\n");
+        stream.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: x-local\r\nX-Local: drop\r\n\r\n6;ext=1\r\none").await.unwrap();
+        let mut rest = [0; 13];
+        stream.read_exact(&mut rest).await.unwrap();
+        assert_eq!(&rest, b"3\r\ntwo\r\n0\r\n\r\n");
+        stream
+            .write_all(b"two\r\n0\r\nX-End: yes\r\n\r\n")
+            .await
+            .unwrap();
+    };
+    let edge = async {
+        let (mut tx, rx) = tokio::io::duplex(3);
+        tx.write_all(b"one").await.unwrap();
+        let mut headers = empty_request().headers;
+        headers.insert("connection", "X-Local".parse().unwrap());
+        headers.insert("x-local", "drop".parse().unwrap());
+        let mut response = proxy
+            .http(Request::new(
+                "POST".parse().unwrap(),
+                "https://web.example.com/upload".parse().unwrap(),
+                headers,
+                Body::from_reader(rx.compat()),
+            ))
+            .await
+            .unwrap();
+        assert!(!response.headers.contains_key("x-local"));
+        let mut first = [0; 3];
+        FuturesRead::read_exact(&mut response.body, &mut first)
+            .await
+            .unwrap();
+        assert_eq!(&first, b"one");
+        tx.write_all(b"two").await.unwrap();
+        tx.shutdown().await.unwrap();
+        assert_eq!(response.body.collect().await.unwrap(), b"two");
+    };
+    tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(origin, edge) })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn forwards_request_body_host_and_origin_errors() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let proxy = proxy(&format!("http://{}", listener.local_addr().unwrap()));
@@ -199,11 +269,11 @@ async fn forwards_request_body_host_and_origin_errors() {
             .await
             .unwrap();
     });
-    let mut headers = HeaderMap::new();
+    let mut headers = empty_request().headers;
     headers.insert("content-length", "7".parse().unwrap());
     let mut response = proxy
         .http(Request::new(
-            Method::POST,
+            "POST".parse().unwrap(),
             "https://web.example.com/upload".parse().unwrap(),
             headers,
             Body::from_bytes(b"payload".to_vec()),
@@ -215,15 +285,75 @@ async fn forwards_request_body_host_and_origin_errors() {
     origin.await.unwrap();
 }
 
+async fn origin_reply(method: Method, reply: &[u8]) -> anyhow::Result<libcfd::Response> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let proxy = proxy(&format!("http://{}", listener.local_addr()?));
+    let origin = async {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        head(&mut stream).await;
+        stream.write_all(reply).await.unwrap();
+    };
+    let request = Request::new(
+        method.as_str().parse()?,
+        "/".parse()?,
+        Default::default(),
+        Body::empty(),
+    );
+    let (_, response) = tokio::join!(origin, proxy.http(request));
+    response
+}
+
+#[tokio::test]
+async fn distinguishes_bodyless_and_close_delimited_replies_from_truncation() {
+    for (method, reply, expected) in [
+        (
+            Method::HEAD,
+            "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n",
+            "",
+        ),
+        (
+            Method::GET,
+            "HTTP/1.1 304 Not Modified\r\nContent-Length: 9\r\n\r\n",
+            "",
+        ),
+        (Method::GET, "HTTP/1.0 200 OK\r\n\r\nunframed", "unframed"),
+    ] {
+        let mut response = origin_reply(method, reply.as_bytes()).await.unwrap();
+        assert_eq!(response.body.collect().await.unwrap(), expected.as_bytes());
+    }
+    for reply in [
+        "Content-Length: 4\r\n\r\nabc",
+        "Transfer-Encoding: chunked\r\n\r\n3\r\nabcXX0\r\n\r\n",
+        "Transfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n",
+        "Transfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\nx",
+    ] {
+        let mut response = origin_reply(
+            Method::GET,
+            format!("HTTP/1.1 200 OK\r\n{reply}").as_bytes(),
+        )
+        .await
+        .unwrap();
+        assert!(response.body.collect().await.is_err(), "{reply:?}");
+    }
+    assert!(
+        origin_reply(
+            Method::GET,
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n"
+        )
+        .await
+        .is_err()
+    );
+}
+
 fn websocket_request() -> Request {
-    let mut headers = HeaderMap::new();
+    let mut headers = empty_request().headers;
     headers.insert(
         "sec-websocket-key",
         "dGhlIHNhbXBsZSBub25jZQ==".parse().unwrap(),
     );
     headers.insert("sec-websocket-version", "13".parse().unwrap());
     Request::new(
-        Method::GET,
+        "GET".parse().unwrap(),
         "https://web.example.com/socket".parse().unwrap(),
         headers,
         Body::empty(),
@@ -259,18 +389,21 @@ async fn websocket_upgrade_preserves_early_frames_and_bidirectional_bytes() {
 
 #[tokio::test]
 async fn public_tcp_route_translates_websocket_frames() {
-    use futures_util::{SinkExt, StreamExt};
-    use tokio_tungstenite::{
-        WebSocketStream,
-        tungstenite::{Message, protocol::Role},
-    };
+    use crate::core::transport::WsByteStream;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let proxy = proxy(&format!("tcp://{}", listener.local_addr().unwrap()));
     let _guard = proxy.cancel.clone().drop_guard();
     let mut incomplete = websocket_request();
     incomplete.headers.remove("sec-websocket-key");
-    let rejected = proxy.websocket(incomplete).await.unwrap().err().unwrap();
-    assert_eq!(rejected.status, http::StatusCode::BAD_REQUEST);
+    let mut noncanonical = websocket_request();
+    noncanonical.headers.insert(
+        "sec-websocket-key",
+        "dGhlIHNhbXBsZSBub25jZR==".parse().unwrap(),
+    );
+    for invalid in [incomplete, noncanonical] {
+        let rejected = proxy.websocket(invalid).await.unwrap().err().unwrap();
+        assert_eq!(rejected.status.as_u16(), 400);
+    }
     let origin = tokio::spawn(async move {
         let (mut stream, _) = listener.accept().await.unwrap();
         let mut bytes = [0; 6];
@@ -279,16 +412,35 @@ async fn public_tcp_route_translates_websocket_frames() {
         stream.write_all(b"reply").await.unwrap();
     });
     let connection = proxy.websocket(websocket_request()).await.unwrap().unwrap();
-    let mut ws =
-        WebSocketStream::from_raw_socket(connection.origin.compat(), Role::Client, None).await;
-    ws.send(Message::Binary(b"secret".to_vec().into()))
-        .await
-        .unwrap();
     assert_eq!(
-        ws.next().await.unwrap().unwrap().into_data().as_ref(),
-        b"reply"
+        connection.response.headers["sec-websocket-accept"],
+        "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
     );
+    let mut ws = WsByteStream::client(connection.origin.compat());
+    ws.write_all(b"secret").await.unwrap();
+    let mut reply = [0; 5];
+    ws.read_exact(&mut reply).await.unwrap();
+    assert_eq!(&reply, b"reply");
     origin.await.unwrap();
+}
+
+#[tokio::test]
+async fn rejects_invalid_origin_upgrade_even_with_a_matching_accept() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy = proxy(&format!("http://{}", listener.local_addr().unwrap()));
+    for extra in [
+        "Connection: close",
+        "Connection: Upgrade\r\nContent-Length: 1",
+        "Connection: Upgrade\r\nSec-WebSocket-Accept: duplicate",
+    ] {
+        let origin = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            head(&mut stream).await;
+            stream.write_all(format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n{extra}\r\n\r\n").as_bytes()).await.unwrap();
+        };
+        let (_, result) = tokio::join!(origin, proxy.websocket(websocket_request()));
+        assert!(result.is_err(), "{extra}");
+    }
 }
 
 #[tokio::test]
@@ -391,6 +543,44 @@ async fn invalid_reload_keeps_connector_alive_and_valid_reload_restarts_it() {
 }
 
 #[tokio::test]
+async fn dropping_or_cancelling_a_stalled_response_releases_the_origin() {
+    for cancel in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = proxy(&format!("http://{}", listener.local_addr().unwrap()));
+        let _guard = proxy.cancel.clone().drop_guard();
+        let origin = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            head(&mut stream).await;
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n")
+                .await
+                .unwrap();
+            assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
+        };
+        let edge = async {
+            let request = Request::new(
+                "GET".parse().unwrap(),
+                "/".parse().unwrap(),
+                Default::default(),
+                Body::empty(),
+            );
+            let mut response = proxy.http(request).await.unwrap();
+            if cancel {
+                proxy.cancel.cancel();
+                assert!(response.body.collect().await.is_err());
+            } else {
+                drop(response);
+            }
+            proxy.tasks.close();
+            proxy.tasks.wait().await;
+        };
+        tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(origin, edge) })
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
 async fn stop_cancels_outstanding_origin_tasks() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let proxy = proxy(&format!("http://{}", listener.local_addr().unwrap()));
@@ -407,9 +597,9 @@ async fn stop_cancels_outstanding_origin_tasks() {
     proxy.spawn(async move {
         let _ = running
             .http(Request::new(
-                Method::GET,
+                "GET".parse().unwrap(),
                 "https://web.example.com/".parse().unwrap(),
-                HeaderMap::new(),
+                Default::default(),
                 Body::empty(),
             ))
             .await;
@@ -428,7 +618,6 @@ async fn stop_cancels_outstanding_origin_tasks() {
 #[tokio::test]
 #[ignore = "Creates a temporary public Cloudflare quick tunnel carrying only a test response"]
 async fn live_native_cloudflare_http2_and_quic() {
-    crate::core::transport::install_ring_provider().unwrap();
     let _ = tracing_subscriber::fmt()
         .with_max_level(tracing::Level::INFO)
         .try_init();
@@ -474,9 +663,9 @@ async fn live_native_cloudflare_http2_and_quic() {
         let verified = tokio::time::timeout(Duration::from_secs(90), async {
             loop {
                 let request = Request::new(
-                    Method::GET,
+                    "GET".parse().unwrap(),
                     public.parse().unwrap(),
-                    HeaderMap::new(),
+                    Default::default(),
                     Body::empty(),
                 );
                 match tokio::time::timeout(Duration::from_secs(8), public_client.http(request))

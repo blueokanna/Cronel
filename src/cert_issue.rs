@@ -210,7 +210,7 @@ pub async fn issue(
         )
         .await?;
         let cert_chain_pem = until_cancel(&cancel, account.certificate(&order)).await?;
-        let private_key_pem = key.serialize_pem();
+        let private_key_pem = crate::proto::base64::encode_pem("PRIVATE KEY", &key.serialize_der());
 
         let cert = Cert {
             id: store::new_id("c"),
@@ -236,11 +236,10 @@ pub async fn issue(
 }
 
 fn leaf_expiration(chain: &str) -> Result<String> {
-    use courierust::courierust_tls::x509::parse_certificate;
-    use rustls::pki_types::{CertificateDer, pem::PemObject};
-    let der =
-        CertificateDer::from_pem_slice(chain.as_bytes()).context("invalid ACME certificate PEM")?;
-    let leaf = parse_certificate(&der)
+    use courierust::courierust_tls::x509::{parse_certificate, parse_pem_certificates};
+    let certs = parse_pem_certificates(chain)
+        .map_err(|e| anyhow::anyhow!("invalid ACME certificate PEM: {e}"))?;
+    let leaf = parse_certificate(certs.first().context("empty ACME certificate chain")?)
         .map_err(|e| anyhow::anyhow!("invalid ACME leaf certificate: {e}"))?;
     Ok(tzcraft::Ticks::from_unix_seconds(leaf.not_after, 0)?
         .to_rfc3339(tzcraft::FractionDigits::None))
@@ -397,7 +396,7 @@ mod tests {
         let certificate = |year| {
             let mut params = rcgen::CertificateParams::default();
             params.not_after = rcgen::date_time_ymd(year, 6, 12);
-            params.self_signed(&key).unwrap().pem()
+            crate::proto::base64::encode_pem("CERTIFICATE", params.self_signed(&key).unwrap().der())
         };
         let chain = certificate(2031) + &certificate(2051);
         assert_eq!(leaf_expiration(&chain).unwrap(), "2031-06-12T00:00:00Z");

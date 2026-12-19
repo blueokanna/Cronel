@@ -25,6 +25,9 @@ impl FramePayload for UdpPacket {
 }
 
 /// Reuses an encoding buffer across control frames and UDP batches.
+///
+/// Writes are not cancellation safe. If a write is interrupted or returns an I/O
+/// error, discard the stream because the peer may have received a partial frame.
 pub struct FrameWriter<W> {
     inner: W,
     frame: Vec<u8>,
@@ -81,6 +84,30 @@ impl<W: AsyncWrite + Unpin> FrameWriter<W> {
         self.inner.flush().await?;
         Ok(self.frame.len())
     }
+
+    /// Writes a UDP batch in bounded chunks of complete frames and flushes once.
+    /// The staging buffer holds at most one frame beyond the chunk threshold.
+    /// Discard the stream on failure because earlier chunks may already have been written.
+    pub async fn write_udp_batch(
+        &mut self,
+        packets: &[UdpPacket],
+        codec: Codec,
+    ) -> Result<(), MessageWriteError> {
+        const CHUNK: usize = 128 * 1024;
+        self.frame.clear();
+        for packet in packets {
+            packet.encode_frame_into(codec, &mut self.frame)?;
+            if self.frame.len() >= CHUNK {
+                self.inner.write_all(&self.frame).await?;
+                self.frame.clear();
+            }
+        }
+        self.inner.write_all(&self.frame).await?;
+        if !packets.is_empty() {
+            self.inner.flush().await?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Error)]
@@ -108,6 +135,9 @@ pub async fn read_msg<R: AsyncRead + Unpin>(
 }
 
 /// The decoded message owns its payload, so the caller can reuse `body`.
+///
+/// A cancelled read may have consumed part of a frame. Keep the same future
+/// pinned across `select!` calls or discard the stream when cancelling it.
 pub async fn read_msg_into<R: AsyncRead + Unpin>(
     reader: &mut R,
     body: &mut Vec<u8>,
@@ -199,6 +229,27 @@ mod tests {
         let (second, _) = read_msg(&mut server).await.unwrap();
         assert!(matches!(first, Message::Ping(_)));
         assert!(matches!(second, Message::Pong(_)));
+    }
+
+    #[tokio::test]
+    async fn udp_batch_bounds_staging_memory_and_preserves_the_wire() {
+        let peer = "[::1]:9000".parse().unwrap();
+        let packets: Vec<_> = (0..32)
+            .map(|i| UdpPacket::new(vec![i; 65_507], Some(peer)))
+            .collect();
+        for codec in [Codec::Binary, Codec::Json] {
+            let mut flat = FrameWriter::new(Vec::new());
+            flat.write_batch(&packets, codec).await.unwrap();
+            let mut bounded = FrameWriter::new(Vec::new());
+            bounded.write_udp_batch(&packets, codec).await.unwrap();
+            let retained = bounded.frame.capacity();
+            println!(
+                "UDP {codec:?} staging capacity {} -> {retained} bytes",
+                flat.frame.capacity()
+            );
+            assert!(retained <= 384 * 1024);
+            assert_eq!(flat.into_inner(), bounded.into_inner());
+        }
     }
 
     #[tokio::test]

@@ -38,9 +38,9 @@ enum Command {
         #[arg(long, default_value = "lego")]
         lego: PathBuf,
     },
-    /// Bridge a local TCP service over a mutually authenticated direct QUIC link.
+    /// Forward loopback TCP over direct QUIC or an authenticated TCP relay.
     Peer,
-    /// Introduce a configured pair of peers using their observed UDP addresses.
+    /// Introduce a pinned peer pair and optionally relay its encrypted traffic.
     Rendezvous,
     /// Forward a loopback TCP service between two pinned libp2p identities.
     #[cfg(feature = "p2p")]
@@ -137,6 +137,7 @@ async fn reload(config_path: PathBuf) -> Result<()> {
 }
 
 fn verify(config_path: PathBuf) -> Result<()> {
+    cronel::core::net::validate_dns_environment()?;
     ClientConfig::load(&config_path)?;
     println!("config ok: {}", config_path.display());
     Ok(())

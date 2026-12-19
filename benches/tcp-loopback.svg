@@ -1,0 +1,65 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 460" role="img" aria-labelledby="title desc">
+<title id="title">TCP tunnel loopback benchmark</title>
+<desc id="desc">Cronel baseline, Cronel adaptive and Orbien round-trip latency and upload throughput in four rotated rounds.</desc>
+<rect width="820" height="460" rx="18" fill="#f7f9fc"/>
+<g font-family="system-ui,sans-serif" fill="#15263c">
+<text x="30" y="36" font-size="23" font-weight="700">TCP tunnel loopback / Windows 11 x64</text>
+<text x="30" y="61" font-size="14" fill="#52647a">TCP multiplexing on &#183; TLS off &#183; 4 rounds &#183; Intel i7-11850H</text>
+<rect x="30" y="80" width="12" height="12" rx="2" fill="#687585"/>
+<text x="48" y="91" font-size="14">Cronel baseline</text>
+<rect x="215" y="80" width="12" height="12" rx="2" fill="#1864ab"/>
+<text x="233" y="91" font-size="14">Cronel adaptive</text>
+<rect x="410" y="80" width="12" height="12" rx="2" fill="#8052a3"/>
+<text x="428" y="91" font-size="14">Orbien 3.10.0</text>
+<text x="30" y="124" font-size="16" font-weight="600">Round-trip latency (&#181;s)</text>
+<path d="M130,139V298" stroke="#dce3eb"/>
+<text x="130" y="315" font-size="12" text-anchor="middle" fill="#52647a">0</text>
+<path d="M282.5,139V298" stroke="#dce3eb"/>
+<text x="282.5" y="315" font-size="12" text-anchor="middle" fill="#52647a">100</text>
+<path d="M435,139V298" stroke="#dce3eb"/>
+<text x="435" y="315" font-size="12" text-anchor="middle" fill="#52647a">200</text>
+<path d="M587.5,139V298" stroke="#dce3eb"/>
+<text x="587.5" y="315" font-size="12" text-anchor="middle" fill="#52647a">300</text>
+<path d="M740,139V298" stroke="#dce3eb"/>
+<text x="740" y="315" font-size="12" text-anchor="middle" fill="#52647a">400</text>
+<text x="30" y="350" font-size="16" font-weight="600">Median upload throughput (MiB/s)</text>
+<path d="M130,365V425" stroke="#dce3eb"/>
+<text x="130" y="442" font-size="12" text-anchor="middle" fill="#52647a">0</text>
+<path d="M282.5,365V425" stroke="#dce3eb"/>
+<text x="282.5" y="442" font-size="12" text-anchor="middle" fill="#52647a">150</text>
+<path d="M435,365V425" stroke="#dce3eb"/>
+<text x="435" y="442" font-size="12" text-anchor="middle" fill="#52647a">300</text>
+<path d="M587.5,365V425" stroke="#dce3eb"/>
+<text x="587.5" y="442" font-size="12" text-anchor="middle" fill="#52647a">450</text>
+<path d="M740,365V425" stroke="#dce3eb"/>
+<text x="740" y="442" font-size="12" text-anchor="middle" fill="#52647a">600</text>
+<text x="30" y="173" font-size="14">p50</text>
+<rect x="130" y="145" width="265.65" height="12" rx="3" fill="#687585"/>
+<text x="402.65" y="155" font-size="11" font-weight="600">174.2</text>
+<rect x="130" y="161" width="256.05" height="12" rx="3" fill="#1864ab"/>
+<text x="393.05" y="171" font-size="11" font-weight="600">167.9</text>
+<rect x="130" y="177" width="253.30" height="12" rx="3" fill="#8052a3"/>
+<text x="390.30" y="187" font-size="11" font-weight="600">166.1</text>
+<text x="30" y="223" font-size="14">p95</text>
+<rect x="130" y="195" width="399.70" height="12" rx="3" fill="#687585"/>
+<text x="536.70" y="205" font-size="11" font-weight="600">262.1</text>
+<rect x="130" y="211" width="390.70" height="12" rx="3" fill="#1864ab"/>
+<text x="527.70" y="221" font-size="11" font-weight="600">256.2</text>
+<rect x="130" y="227" width="381.10" height="12" rx="3" fill="#8052a3"/>
+<text x="518.10" y="237" font-size="11" font-weight="600">249.9</text>
+<text x="30" y="273" font-size="14">p99</text>
+<rect x="130" y="245" width="545.80" height="12" rx="3" fill="#687585"/>
+<text x="682.80" y="255" font-size="11" font-weight="600">357.9</text>
+<rect x="130" y="261" width="519.87" height="12" rx="3" fill="#1864ab"/>
+<text x="656.87" y="271" font-size="11" font-weight="600">340.9</text>
+<rect x="130" y="277" width="520.33" height="12" rx="3" fill="#8052a3"/>
+<text x="657.33" y="287" font-size="11" font-weight="600">341.2</text>
+<text x="30" y="397" font-size="14">Upload</text>
+<rect x="130" y="369" width="464.39" height="12" rx="3" fill="#687585"/>
+<text x="601.39" y="379" font-size="11" font-weight="600">456.8</text>
+<rect x="130" y="385" width="576.26" height="12" rx="3" fill="#1864ab"/>
+<text x="713.26" y="395" font-size="11" font-weight="600">566.8</text>
+<rect x="130" y="401" width="509.19" height="12" rx="3" fill="#8052a3"/>
+<text x="646.19" y="411" font-size="11" font-weight="600">500.8</text>
+</g>
+</svg>

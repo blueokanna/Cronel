@@ -1,3 +1,30 @@
+//! Reverse tunnels for services behind NAT.
+//!
+//! The default build exposes the [wire protocol](proto) without a Tokio runtime.
+//! Enable `runtime` to embed the client, `cli` for the client and server binaries,
+//! or `cloudflare-edge` for the named tunnel connector. `app` exposes the Flutter
+//! Rust Bridge API. The documentation on docs.rs includes all features.
+//!
+//! # Reading and writing frames
+//!
+//! Append to a reusable buffer with [`proto::Message::encode_frame_into`].
+//! [`proto::Message::decode_frame`] consumes a single complete frame and returns
+//! its codec so a response can use the same encoding.
+//!
+//! ```rust
+//! use cronel::proto::{Codec, Message, msg::Ping};
+//!
+//! let mut buffer = Vec::new();
+//! let ping = Message::Ping(Ping::default());
+//! ping.encode_frame_into(Codec::Binary, &mut buffer)?;
+//! let mut input = buffer.as_slice();
+//! let Some((Message::Ping(_), Codec::Binary)) = Message::decode_frame(&mut input)? else {
+//!     panic!("expected a complete binary ping");
+//! };
+//! assert!(input.is_empty());
+//! # Ok::<(), cronel::proto::FrameError>(())
+//! ```
+
 extern crate alloc;
 
 #[cfg(feature = "runtime")]
@@ -24,11 +51,32 @@ mod frb_generated;
 pub mod process_stats;
 
 #[cfg(any(feature = "runtime", feature = "http"))]
-#[allow(deprecated)]
-fn tls_provider() -> std::sync::Arc<rustls::crypto::CryptoProvider> {
-    use std::sync::{Arc, OnceLock};
-    static PROVIDER: OnceLock<Arc<rustls::crypto::CryptoProvider>> = OnceLock::new();
-    PROVIDER
-        .get_or_init(|| Arc::new(rustls::crypto::ring::default_provider()))
-        .clone()
+fn system_roots() -> anyhow::Result<courierust::courierust_tls::RootStore> {
+    use courierust::courierust_tls::RootStore;
+    let mut store = RootStore::new();
+    #[cfg(not(target_os = "android"))]
+    store
+        .load_system()
+        .map_err(|e| anyhow::anyhow!("read system trust anchors: {e}"))?;
+    #[cfg(target_os = "android")]
+    {
+        for path in [
+            "/apex/com.android.conscrypt/cacerts",
+            "/system/etc/security/cacerts",
+        ] {
+            let Ok(entries) = std::fs::read_dir(path) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                if let Ok(text) = std::fs::read_to_string(entry.path()) {
+                    let _ = store.add_pem(&text);
+                }
+            }
+            if !store.is_empty() {
+                break;
+            }
+        }
+    }
+    anyhow::ensure!(!store.is_empty(), "no system trust anchors found");
+    Ok(store)
 }

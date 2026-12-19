@@ -33,7 +33,7 @@ pub fn resolve_client_config_path(explicit: Option<&str>) -> anyhow::Result<Path
         anyhow::bail!(
             "config file not found: '{raw}'\n\
              \n\
-             Specify a valid TOML with -c/--config.\n\
+             Specify a valid TOML or JSON profile with -c/--config.\n\
              Example:\n\
                cronel -c conf/cronel.toml"
         );
@@ -57,13 +57,71 @@ pub fn resolve_client_config_path(explicit: Option<&str>) -> anyhow::Result<Path
     )
 }
 
-pub(crate) fn read_toml_file(path: &Path) -> anyhow::Result<String> {
+pub(crate) fn read_config_file(path: &Path) -> anyhow::Result<String> {
     fs::read_to_string(path).with_context(|| {
         format!(
             "failed to read config file '{}'; specify a valid path with -c/--config",
             path.display()
         )
     })
+}
+
+/// Reads and decodes a TOML or `.json` runtime profile with environment expansion.
+/// JSON expansion applies to string values after parsing. TOML retains template
+/// substitution before parsing for compatibility with existing profiles.
+pub fn load_profile<T: for<'de> nextjson::NsonDeserialize<'de>>(path: &Path) -> anyhow::Result<T> {
+    parse_profile(&read_config_file(path)?, path, true)
+}
+
+pub(crate) fn parse_profile<T: for<'de> nextjson::NsonDeserialize<'de>>(
+    text: &str,
+    path: &Path,
+    expand: bool,
+) -> anyhow::Result<T> {
+    let extension = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default();
+    if extension.eq_ignore_ascii_case("json") {
+        let mut value = nextjson::nextdecode(text.as_bytes()).map_err(|error| {
+            let line = text.as_bytes()[..error.offset().min(text.len())]
+                .iter()
+                .filter(|&&byte| byte == b'\n')
+                .count()
+                + 1;
+            anyhow::anyhow!("Invalid JSON in '{}' at line {line}", path.display())
+        })?;
+        if expand {
+            expand_json_values(&mut value)?;
+        }
+        return nextjson::from_value(value)
+            .map_err(|_| anyhow::anyhow!("Invalid JSON profile fields in '{}'", path.display()));
+    }
+    anyhow::ensure!(
+        !extension.eq_ignore_ascii_case("yaml") && !extension.eq_ignore_ascii_case("yml"),
+        "YAML profiles are unsupported; use TOML or JSON"
+    );
+    if expand {
+        return parse_config_toml(&expand_env_placeholders(text)?, path);
+    }
+    parse_config_toml(text, path)
+}
+
+fn expand_json_values(value: &mut nextjson::Value) -> anyhow::Result<()> {
+    use nextjson::Value;
+    match value {
+        Value::String(text) => {
+            if let std::borrow::Cow::Owned(expanded) = expand_env_placeholders(text)? {
+                *text = expanded;
+            }
+        }
+        Value::Array(items) => items.iter_mut().try_for_each(expand_json_values)?,
+        Value::Object(map) => map
+            .iter_mut()
+            .try_for_each(|(_, value)| expand_json_values(value))?,
+        _ => {}
+    }
+    Ok(())
 }
 
 /// Parser diagnostics can quote credentials expanded from the environment.
@@ -224,6 +282,27 @@ pub(crate) fn resolve_maybe_relative(base: &Path, p: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn json_profile_loads_through_the_same_schema_and_keeps_tokens_as_strings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cronel.JSON");
+        let input = r#"{
+            "server": "127.0.0.1:9527",
+            "transport": { "protocol": "tcp", "tls": { "enable": false } },
+            "auth": { "token": "{{env.CRONEL_TEST_JSON_UNSET_5DB1:key\"value\\tail}}" },
+            "tunnels": [{ "name": "loopback", "protocol": "tcp", "service": "127.0.0.1:8080", "remotePort": 9000 }]
+        }"#;
+        std::fs::write(&path, input).unwrap();
+        let config = ClientConfig::load(&path).unwrap();
+        assert_eq!(config.auth.token, "key\"value\\tail");
+        assert_eq!(config.tunnels[0].remote_port, 9000);
+        assert!(!config.transport.tls.enable);
+        std::fs::write(&path, r#"{"server": { "secret": "do-not-print" }}"#).unwrap();
+        let error = ClientConfig::load(path).unwrap_err().to_string();
+        assert!(error.contains("Invalid JSON profile fields"));
+        assert!(!error.contains("do-not-print"));
+    }
 
     #[test]
     fn wss_uses_https_port_and_requires_origin_tls() {

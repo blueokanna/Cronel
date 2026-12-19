@@ -1,5 +1,5 @@
+use super::quic_tls::{client_crypto_from_tls_files, server_crypto_from_tls_files};
 use super::stream::{DynStream, boxed_stream};
-use super::tls::{client_crypto_from_tls_files, server_crypto_from_tls_files};
 use anyhow::{Context, Result};
 use quinn::{
     ClientConfig, Connection, Endpoint, EndpointConfig, RecvStream, SendStream, ServerConfig,

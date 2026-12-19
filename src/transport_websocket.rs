@@ -10,6 +10,7 @@
 
 use super::stream::{DynStream, boxed_stream};
 use crate::core::tls::PrefixedStream;
+use crate::proto::base64;
 use anyhow::{Context, Result, bail};
 use courierust::courierust_h1::{parse_request_line, parse_status_line, read_headers};
 use courierust::courierust_http::{Method, header::HeaderMap};
@@ -27,6 +28,18 @@ pub const CRONEL_WEBSOCKET_PATH: &str = "/~!cronel";
 const MAX_HANDSHAKE_BYTES: usize = 8 * 1024;
 const MAX_HEADER_LEN: usize = 14;
 const MAX_WRITE_PAYLOAD: usize = 64 * 1024;
+
+pub(crate) fn websocket_accept(key: &str) -> Option<String> {
+    if key.len() != 24 || base64::decode_canonical(key.as_bytes())?.len() != 16 {
+        return None;
+    }
+    let mut challenge = [0; 24 + handshake::WS_GUID.len()];
+    challenge[..24].copy_from_slice(key.as_bytes());
+    challenge[24..].copy_from_slice(handshake::WS_GUID);
+    Some(base64::encode(&courierust::courierust_crypto::sha1::sha1(
+        &challenge,
+    )))
+}
 
 pub fn normalize_ws_path(path: &str) -> String {
     let trimmed = path.trim();
@@ -92,7 +105,11 @@ where
     if host_header.is_empty() || !host_header.bytes().all(|b| b.is_ascii_graphic()) {
         bail!("invalid WebSocket Host header");
     }
-    let key = handshake::generate_key().map_err(|e| anyhow::anyhow!("websocket key: {e}"))?;
+    let mut nonce = [0; 16];
+    SystemRandom::new()
+        .fill(&mut nonce)
+        .map_err(|_| anyhow::anyhow!("cannot generate websocket key"))?;
+    let key = base64::encode(&nonce);
     let mut request = format!(
         "GET {path} HTTP/1.1\r\n\
          Host: {host_header}\r\n\
@@ -147,12 +164,11 @@ where
     {
         bail!("websocket upgrade response headers missing");
     }
-    let expected =
-        handshake::accept_key(&key).map_err(|e| anyhow::anyhow!("websocket accept key: {e}"))?;
-    if headers
-        .get("sec-websocket-accept")
-        .and_then(|h| h.to_str().ok())
-        != Some(expected.as_str())
+    let expected = websocket_accept(&key).context("invalid websocket key")?;
+    if !headers
+        .get_all("sec-websocket-accept")
+        .map(|v| v.as_bytes())
+        .eq([expected.as_bytes()])
     {
         bail!("websocket upgrade returned an invalid Sec-WebSocket-Accept");
     }
@@ -180,15 +196,20 @@ async fn server_upgrade(
     {
         bail!("websocket upgrade headers missing");
     }
-    let key = headers
-        .get("sec-websocket-key")
-        .and_then(|h| h.to_str().ok())
-        .unwrap_or_default();
-    if !handshake::is_valid_key(key) {
-        bail!("websocket upgrade key is invalid");
+    let mut keys = headers.get_all("sec-websocket-key");
+    let accept = keys
+        .next()
+        .and_then(|v| v.to_str().ok())
+        .and_then(websocket_accept)
+        .filter(|_| keys.next().is_none())
+        .context("websocket upgrade key is invalid")?;
+    if !headers
+        .get_all("sec-websocket-version")
+        .map(|v| v.as_bytes())
+        .eq([b"13".as_slice()])
+    {
+        bail!("expected WebSocket version 13");
     }
-    let accept =
-        handshake::accept_key(key).map_err(|e| anyhow::anyhow!("websocket accept key: {e}"))?;
 
     let reply = format!(
         "HTTP/1.1 101 Switching Protocols\r\n\
@@ -442,7 +463,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for WsByteStream<S> {
                 return Poll::Ready(Ok(()));
             }
 
-            if !this.write_frame.is_empty() || this.flush_reply {
+            // Only a control reply must finish before this read can return.
+            // Otherwise leave a blocked writer's socket waker in place.
+            if this.flush_reply || (this.write_waiter.is_none() && !this.write_frame.is_empty()) {
                 match this.poll_output(cx, true) {
                     Poll::Pending if this.flush_reply => return Poll::Pending,
                     Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),

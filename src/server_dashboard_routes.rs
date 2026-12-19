@@ -206,7 +206,7 @@ fn authorized(state: &DashState, req: &Request<Body>) -> bool {
     else {
         return false;
     };
-    let Some(raw) = cronel::proto::base64::decode(encoded.trim().as_bytes()) else {
+    let Some(raw) = cronel::proto::base64::decode_canonical(encoded.trim().as_bytes()) else {
         return false;
     };
     let Ok(text) = String::from_utf8(raw) else {

@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, bail, ensure};
-use http::{HeaderValue, StatusCode, Uri};
+use courierust::courierust_http::{StatusCode, uri::Url};
 use nextjson::{Map, NsonDeserialize, Value};
 use regex::Regex;
 use std::{sync::Arc, time::Duration};
@@ -10,9 +10,9 @@ pub struct Route {
     pub hostname: String,
     pub path: Option<Regex>,
     pub target: Target,
-    pub host_header: Option<HeaderValue>,
+    pub host_header: Option<String>,
     pub server_name: Option<String>,
-    pub tls: Option<Arc<rustls::ClientConfig>>,
+    pub tls: Option<Arc<courierust::courierust_tls::ClientConfig>>,
     pub connect_timeout: Duration,
     pub tls_timeout: Duration,
     pub tcp_keep_alive: Duration,
@@ -21,8 +21,8 @@ pub struct Route {
 }
 
 pub enum Target {
-    Http(Uri),
-    Tcp(Uri),
+    Http(Url),
+    Tcp(Url),
     Status(StatusCode),
 }
 
@@ -122,39 +122,16 @@ impl Routes {
             );
             validate_options(&options)?;
             let target = if let Some(code) = rule.service.strip_prefix("http_status:") {
-                let code =
-                    StatusCode::from_u16(code.parse().context("Invalid http_status service")?)?;
+                let code: u16 = code.parse().context("Invalid http_status service")?;
                 ensure!(
-                    code.as_u16() >= 200,
+                    (200..=599).contains(&code),
                     "http_status requires a final HTTP status"
                 );
-                Target::Status(code)
+                Target::Status(StatusCode::from_u16(code))
             } else {
-                let uri: Uri = rule
-                    .service
-                    .parse()
-                    .context("Invalid ingress service URL")?;
-                ensure!(
-                    uri.host().is_some() && !uri.authority().unwrap().as_str().contains('@'),
-                    "Invalid ingress service authority"
-                );
-                ensure!(
-                    uri.path() == "/" || uri.path().is_empty(),
-                    "Ingress service must not contain a path"
-                );
-                ensure!(
-                    uri.query().is_none(),
-                    "Ingress service must not contain a query"
-                );
-                match uri.scheme_str() {
-                    Some("http" | "https") => Target::Http(uri),
-                    Some("tcp" | "ssh" | "rdp" | "smb") => Target::Tcp(uri),
-                    _ => bail!(
-                        "Unsupported ingress service; use http, https, tcp, ssh, rdp, smb or http_status"
-                    ),
-                }
+                parse_service(&rule.service)?
             };
-            let tls = if matches!(&target, Target::Http(uri) if uri.scheme_str() == Some("https")) {
+            let tls = if matches!(&target, Target::Http(uri) if uri.scheme == "https") {
                 let mut cfg = (*crate::core::transport::new_client_tls_config(
                     "",
                     "",
@@ -162,8 +139,7 @@ impl Routes {
                 )?)
                 .clone();
                 if flag(&options, "noTLSVerify") {
-                    cfg.dangerous()
-                        .set_certificate_verifier(Arc::new(OriginNoVerify));
+                    cfg.verify = false;
                 }
                 Some(Arc::new(cfg))
             } else {
@@ -176,7 +152,10 @@ impl Routes {
                 tls,
                 host_header: text(&options, "httpHostHeader")
                     .filter(|s| !s.is_empty())
-                    .map(HeaderValue::from_str)
+                    .map(|s| {
+                        authority_host(s).context("Invalid origin httpHostHeader")?;
+                        Ok::<_, anyhow::Error>(s.to_owned())
+                    })
                     .transpose()?,
                 server_name: text(&options, "originServerName")
                     .filter(|s| !s.is_empty())
@@ -193,14 +172,7 @@ impl Routes {
 
     pub fn find(&self, request: &libcfd::Request) -> Option<Arc<Route>> {
         let path = percent_encoding::percent_decode_str(request.uri.path()).decode_utf8_lossy();
-        let host = request
-            .headers
-            .get(http::header::HOST)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.parse::<http::uri::Authority>().ok())
-            .map(|a| a.host().to_ascii_lowercase())
-            .or_else(|| request.uri.host().map(str::to_ascii_lowercase))
-            .unwrap_or_default();
+        let host = request_host(request).unwrap_or_default();
         self.rules
             .iter()
             .find(|rule| {
@@ -213,6 +185,58 @@ impl Routes {
                     && rule.path.as_ref().is_none_or(|p| p.is_match(&path))
             })
             .cloned()
+    }
+}
+
+fn parse_service(service: &str) -> Result<Target> {
+    let (scheme, authority) = service
+        .split_once("://")
+        .context("Invalid ingress service URL")?;
+    let authority = authority.strip_suffix('/').unwrap_or(authority);
+    ensure!(
+        !authority.contains(['/', '?', '#', '@', '\\']),
+        "Expected an ingress authority without credentials, path or query"
+    );
+    let scheme = scheme.to_ascii_lowercase();
+    match scheme.as_str() {
+        "http" | "https" => Ok(Target::Http(Url::parse(service)?)),
+        "tcp" | "ssh" | "rdp" | "smb" => {
+            let mut url = Url::parse(&format!("http://{authority}"))?;
+            if !authority
+                .rsplit_once(']')
+                .map_or(authority, |(_, tail)| tail)
+                .contains(':')
+            {
+                url.port = match scheme.as_str() {
+                    "ssh" => 22,
+                    "rdp" => 3389,
+                    "smb" => 445,
+                    _ => 80,
+                };
+            }
+            Ok(Target::Tcp(url))
+        }
+        _ => {
+            bail!("Unsupported ingress service; use http, https, tcp, ssh, rdp, smb or http_status")
+        }
+    }
+}
+
+fn authority_host(authority: &str) -> Option<String> {
+    if authority.contains(['/', '?', '#', '@', '\\']) {
+        return None;
+    }
+    let url = Url::parse(&format!("http://{authority}")).ok()?;
+    crate::core::tls::valid_server_name(&url.host).then_some(url.host)
+}
+
+pub(super) fn request_host(request: &libcfd::Request) -> Option<String> {
+    match request.headers.get("host") {
+        Some(header) => authority_host(header.to_str().ok()?),
+        None => request
+            .uri
+            .host()
+            .map(|s| s.trim_matches(['[', ']']).to_ascii_lowercase()),
     }
 }
 
@@ -287,52 +311,6 @@ fn validate_options(options: &Map) -> Result<()> {
     Ok(())
 }
 
-#[derive(Debug)]
-struct OriginNoVerify;
-impl rustls::client::danger::ServerCertVerifier for OriginNoVerify {
-    fn verify_server_cert(
-        &self,
-        _: &rustls::pki_types::CertificateDer<'_>,
-        _: &[rustls::pki_types::CertificateDer<'_>],
-        _: &rustls::pki_types::ServerName<'_>,
-        _: &[u8],
-        _: rustls::pki_types::UnixTime,
-    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        Ok(rustls::client::danger::ServerCertVerified::assertion())
-    }
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &rustls::pki_types::CertificateDer<'_>,
-        signature: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(
-            message,
-            cert,
-            signature,
-            &crate::tls_provider().signature_verification_algorithms,
-        )
-    }
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &rustls::pki_types::CertificateDer<'_>,
-        signature: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(
-            message,
-            cert,
-            signature,
-            &crate::tls_provider().signature_verification_algorithms,
-        )
-    }
-    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        crate::tls_provider()
-            .signature_verification_algorithms
-            .supported_schemes()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -346,7 +324,7 @@ mod tests {
             ("https://badexample.com/api/a", 404),
         ] {
             let req = libcfd::Request::new(
-                http::Method::GET,
+                "GET".parse().unwrap(),
                 url.parse().unwrap(),
                 Default::default(),
                 libcfd::Body::empty(),
@@ -373,7 +351,7 @@ mod tests {
     fn null_options_inherit_and_encoded_paths_match_decoded_routes() {
         let routes = Routes::parse(br#"{"originRequest":{"httpHostHeader":"internal.test"},"ingress":[{"path":"^/space here/","service":"http://localhost","originRequest":{"httpHostHeader":null}},{"hostname":"*","path":null,"originRequest":null,"service":"http_status:404"}]}"#).unwrap();
         let request = libcfd::Request::new(
-            http::Method::GET,
+            "GET".parse().unwrap(),
             "https://example.com/space%20here/a".parse().unwrap(),
             Default::default(),
             libcfd::Body::empty(),

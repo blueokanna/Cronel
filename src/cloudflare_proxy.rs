@@ -1,22 +1,17 @@
+#[path = "cloudflare_origin.rs"]
+mod origin;
+
 use super::routes::{Route, Routes, Target};
-use anyhow::{Context, Result, ensure};
-use bytes::Bytes;
-use futures_util::{SinkExt, StreamExt, TryStreamExt};
-use http::{HeaderMap, Method, StatusCode, Uri, header};
-use http_body_util::{BodyExt, StreamBody};
-use hyper_util::rt::TokioIo;
+use crate::core::transport::{DynStream, WsByteStream};
+use anyhow::{Context, Result};
+use courierust::courierust_http::{StatusCode, uri::Url};
 use libcfd::{
     Body, HttpOrigin, HttpResponder, Request, Response, StreamOrigin, WebSocketConnection,
     WebSocketResponder,
 };
 use std::{future::Future, sync::Arc, time::Duration};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio_util::{
-    compat::{FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt},
-    io::{ReaderStream, StreamReader},
-    sync::CancellationToken,
-    task::TaskTracker,
-};
+use tokio::io::{self, AsyncWriteExt};
+use tokio_util::{compat::TokioAsyncReadCompatExt, sync::CancellationToken, task::TaskTracker};
 
 #[derive(Clone)]
 pub struct Proxy {
@@ -42,20 +37,11 @@ impl Proxy {
     async fn connect(
         &self,
         route: &Route,
-        uri: &Uri,
+        uri: &Url,
         request_host: Option<&str>,
-    ) -> Result<crate::core::transport::DynStream> {
-        let host = uri
-            .host()
-            .context("Missing origin host")?
-            .trim_matches(['[', ']']);
-        let port = uri.port_u16().unwrap_or(match uri.scheme_str() {
-            Some("https") => 443,
-            Some("ssh") => 22,
-            Some("rdp") => 3389,
-            Some("smb") => 445,
-            _ => 80,
-        });
+    ) -> Result<DynStream> {
+        let host = uri.host.as_str();
+        let port = uri.port;
         let tcp = tokio::time::timeout(
             route.connect_timeout,
             dial_origin(host, port, route.no_happy_eyeballs),
@@ -87,100 +73,57 @@ impl Proxy {
         &self,
         mut request: Request,
         route: &Route,
-        uri: &Uri,
+        uri: &Url,
         websocket: bool,
-    ) -> Result<hyper::Response<hyper::body::Incoming>> {
-        let public_name = request
-            .headers
-            .get(header::HOST)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.parse::<http::uri::Authority>().ok())
-            .map(|a| a.host().trim_matches(['[', ']']).to_owned())
-            .or_else(|| request.uri.host().map(str::to_owned));
+    ) -> Result<origin::Reply> {
+        let public_name = super::routes::request_host(&request);
         let stream = self.connect(route, uri, public_name.as_deref()).await?;
-        let (mut sender, connection) =
-            hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
-        self.spawn(async move {
-            if let Err(e) = connection.with_upgrades().await {
-                tracing::debug!(error = %e, "Cloudflare origin HTTP connection ended");
-            }
-        });
-        let target = request
-            .uri
-            .path_and_query()
-            .map_or("/", |p| p.as_str())
-            .to_owned();
-        let public_host = request.uri.authority().map(|a| a.as_str().to_owned());
-        strip_hop_headers(&mut request.headers);
-        // Edge transport metadata must not be passed on as origin headers.
-        request
-            .headers
-            .remove("cf-cloudflared-proxy-connection-upgrade");
-        request.headers.remove("cf-cloudflared-proxy-src");
+        let headers = &mut request.headers;
+        let names: Vec<_> = headers
+            .get_all("connection")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|s| s.split(','))
+            .map(|s| s.trim().to_owned())
+            .collect();
+        for name in &names {
+            headers.remove(name.as_str());
+        }
+        for name in HOP_HEADERS {
+            headers.remove(*name);
+        }
+        headers.remove("cf-cloudflared-proxy-connection-upgrade");
+        headers.remove("cf-cloudflared-proxy-src");
         if let Some(host) = &route.host_header {
-            request.headers.insert(header::HOST, host.clone());
-        } else if !request.headers.contains_key(header::HOST) {
-            request.headers.insert(
-                header::HOST,
-                public_host
-                    .as_deref()
-                    .unwrap_or(uri.authority().unwrap().as_str())
-                    .parse()?,
-            );
+            headers.insert("host", host.parse()?);
+        } else if !headers.contains_key("host") {
+            let host = request
+                .uri
+                .authority()
+                .map_or_else(|| uri.authority(), |a| a.to_string());
+            headers.insert("host", host.parse()?);
         }
         if websocket {
-            request
-                .headers
-                .insert(header::CONNECTION, "Upgrade".parse()?);
-            request
-                .headers
-                .insert(header::UPGRADE, "websocket".parse()?);
+            headers.insert("connection", "Upgrade".parse()?);
+            headers.insert("upgrade", "websocket".parse()?);
         }
-        let body: http_body_util::combinators::UnsyncBoxBody<Bytes, std::io::Error> =
-            if request.body.size_hint() == Some(0) {
-                http_body_util::Empty::new()
-                    .map_err(|never| match never {})
-                    .boxed_unsync()
-            } else {
-                let stream =
-                    ReaderStream::new(request.body.compat()).map_ok(hyper::body::Frame::data);
-                StreamBody::new(stream).boxed_unsync()
-            };
-        let mut origin = http::Request::builder()
-            .method(request.method)
-            .uri(target)
-            .body(body)?;
-        *origin.headers_mut() = request.headers;
-        tokio::time::timeout(Duration::from_secs(90), sender.send_request(origin))
-            .await
-            .context("Origin response headers timed out")?
-            .context("Origin HTTP request failed")
+        tokio::time::timeout(
+            Duration::from_secs(90),
+            origin::exchange(self, stream, request, websocket),
+        )
+        .await
+        .context("Origin response headers timed out")?
     }
 
     pub async fn http(&self, request: Request) -> Result<Response> {
         let route = self.route(&request)?;
         match &route.target {
-            Target::Status(status) => Ok(Response::new(*status, HeaderMap::new(), Body::empty())),
-            Target::Http(uri) => {
-                let head = request.method == Method::HEAD;
-                let response = self.exchange(request, &route, uri, false).await?;
-                let (mut parts, body) = response.into_parts();
-                strip_hop_headers(&mut parts.headers);
-                let body = if head {
-                    Body::empty()
-                } else {
-                    Body::from_reader(
-                        StreamReader::new(body.into_data_stream().map_err(std::io::Error::other))
-                            .compat(),
-                    )
-                };
-                Ok(Response::new(parts.status, parts.headers, body))
-            }
-            Target::Tcp(_) => Ok(Response::new(
+            Target::Status(status) => response(*status, Body::empty()),
+            Target::Http(uri) => Ok(self.exchange(request, &route, uri, false).await?.response),
+            Target::Tcp(_) => response(
                 StatusCode::BAD_REQUEST,
-                HeaderMap::new(),
                 Body::from_bytes(b"This route requires a WebSocket TCP client".to_vec()),
-            )),
+            ),
         }
     }
 
@@ -191,70 +134,23 @@ impl Proxy {
         let route = self.route(&request)?;
         match &route.target {
             Target::Http(uri) => {
-                let expected = request
-                    .headers
-                    .get("sec-websocket-key")
-                    .and_then(|h| h.to_str().ok())
-                    .map(libcfd::websocket_accept);
-                let mut response = self.exchange(request, &route, uri, true).await?;
-                if response.status() != StatusCode::SWITCHING_PROTOCOLS {
-                    let (mut parts, body) = response.into_parts();
-                    strip_hop_headers(&mut parts.headers);
-                    return Ok(Err(Response::new(
-                        parts.status,
-                        parts.headers,
-                        Body::from_reader(
-                            StreamReader::new(
-                                body.into_data_stream().map_err(std::io::Error::other),
-                            )
-                            .compat(),
-                        ),
-                    )));
-                }
-                ensure!(
-                    expected.as_deref().is_some_and(|v| response
-                        .headers()
-                        .get("sec-websocket-accept")
-                        .is_some_and(|h| h == v)),
-                    "Invalid origin WebSocket handshake"
-                );
-                let headers = response.headers().clone();
-                let upgraded = hyper::upgrade::on(&mut response).await?;
-                Ok(Ok(WebSocketConnection {
-                    response: Response::new(
-                        StatusCode::SWITCHING_PROTOCOLS,
-                        headers,
-                        Body::empty(),
-                    ),
-                    origin: libcfd::Stream::from_io(TokioIo::new(upgraded).compat()),
-                }))
+                let origin::Reply { response, upgraded } =
+                    self.exchange(request, &route, uri, true).await?;
+                Ok(match upgraded {
+                    Some(origin) => Ok(WebSocketConnection { response, origin }),
+                    None => Err(response),
+                })
             }
             Target::Tcp(uri) => {
-                let Some(key) = request
-                    .headers
-                    .get("sec-websocket-key")
-                    .and_then(|value| value.to_str().ok())
-                    .filter(|key| {
-                        key.len() == 24
-                            && crate::proto::base64::decode(key.as_bytes()).is_some_and(|nonce| {
-                                nonce.len() == 16 && crate::proto::base64::encode(&nonce) == *key
-                            })
-                    })
-                else {
-                    return Ok(Err(Response::new(
-                        StatusCode::BAD_REQUEST,
-                        HeaderMap::new(),
-                        Body::empty(),
-                    )));
+                let Some(accept) = websocket_accept(&request) else {
+                    return Ok(Err(response(StatusCode::BAD_REQUEST, Body::empty())?));
                 };
                 let tcp = self.connect(&route, uri, None).await?;
-                let mut headers = HeaderMap::new();
-                headers.insert(header::CONNECTION, "Upgrade".parse()?);
-                headers.insert(header::UPGRADE, "websocket".parse()?);
-                headers.insert(
-                    "sec-websocket-accept",
-                    libcfd::websocket_accept(key).parse()?,
-                );
+                let mut reply = response(StatusCode::SWITCHING_PROTOCOLS, Body::empty())?;
+                let headers = &mut reply.headers;
+                headers.insert("connection", "Upgrade".parse()?);
+                headers.insert("upgrade", "websocket".parse()?);
+                headers.insert("sec-websocket-accept", accept.parse()?);
                 let (edge, bridge) = tokio::io::duplex(64 * 1024);
                 self.spawn(async move {
                     if let Err(e) = websocket_tcp(bridge, tcp).await {
@@ -262,32 +158,22 @@ impl Proxy {
                     }
                 });
                 Ok(Ok(WebSocketConnection {
-                    response: Response::new(
-                        StatusCode::SWITCHING_PROTOCOLS,
-                        headers,
-                        Body::empty(),
-                    ),
+                    response: reply,
                     origin: libcfd::Stream::from_io(edge.compat()),
                 }))
             }
-            Target::Status(status) => {
-                Ok(Err(Response::new(*status, HeaderMap::new(), Body::empty())))
-            }
+            Target::Status(status) => Ok(Err(response(*status, Body::empty())?)),
         }
     }
 }
 
-async fn dial_origin(
-    host: &str,
-    port: u16,
-    sequential: bool,
-) -> std::io::Result<tokio::net::TcpStream> {
+async fn dial_origin(host: &str, port: u16, sequential: bool) -> Result<tokio::net::TcpStream> {
+    let addresses = crate::core::net::resolve_socket_addrs(host, port).await?;
     if sequential {
-        return tokio::net::TcpStream::connect((host, port)).await;
+        return Ok(tokio::net::TcpStream::connect(addresses.as_slice()).await?);
     }
-    let addresses: Vec<_> = tokio::net::lookup_host((host, port)).await?.collect();
     let prefer_v4 = addresses.first().is_some_and(std::net::SocketAddr::is_ipv4);
-    crate::core::net::connect_tcp_addresses(&addresses, prefer_v4).await
+    Ok(crate::core::net::connect_tcp_addresses(&addresses, prefer_v4).await?)
 }
 
 impl HttpOrigin for Proxy {
@@ -321,82 +207,44 @@ impl StreamOrigin<WebSocketResponder> for Proxy {
     }
 }
 
-fn strip_hop_headers(headers: &mut HeaderMap) {
-    let names: Vec<_> = headers
-        .get_all(header::CONNECTION)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|s| s.split(','))
-        .filter_map(|s| s.trim().parse::<header::HeaderName>().ok())
-        .collect();
-    for name in names {
-        headers.remove(name);
-    }
-    for name in [
-        "connection",
-        "keep-alive",
-        "proxy-authenticate",
-        "proxy-authorization",
-        "te",
-        "trailer",
-        "transfer-encoding",
-        "upgrade",
-    ] {
-        headers.remove(name);
-    }
+const HOP_HEADERS: &[&str] = &[
+    "connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "proxy-connection",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+];
+
+fn response(status: StatusCode, body: Body) -> Result<Response> {
+    Ok(Response::new(
+        status.as_u16().try_into()?,
+        Default::default(),
+        body,
+    ))
 }
 
-async fn websocket_tcp(
-    edge: tokio::io::DuplexStream,
-    tcp: crate::core::transport::DynStream,
-) -> Result<()> {
-    use tokio_tungstenite::{
-        WebSocketStream,
-        tungstenite::{
-            Message,
-            protocol::{Role, WebSocketConfig},
-        },
+fn websocket_accept(request: &Request) -> Option<String> {
+    let mut keys = request.headers.get_all("sec-websocket-key").iter();
+    let key = keys.next()?.to_str().ok()?;
+    if keys.next().is_some() {
+        return None;
+    }
+    crate::core::transport::websocket_accept(key)
+}
+
+async fn websocket_tcp(edge: io::DuplexStream, tcp: DynStream) -> Result<()> {
+    let (mut source, mut sink) = io::split(WsByteStream::server(edge));
+    let (mut reader, mut writer) = io::split(tcp);
+    let result = tokio::select! {
+        result = io::copy(&mut source, &mut writer) => result,
+        result = io::copy(&mut reader, &mut sink) => result,
     };
-    const CHUNK_SIZE: usize = 32 * 1024;
-    let config = WebSocketConfig::default()
-        .read_buffer_size(CHUNK_SIZE)
-        .write_buffer_size(CHUNK_SIZE)
-        .max_write_buffer_size(4 * CHUNK_SIZE);
-    let ws = WebSocketStream::from_raw_socket(edge, Role::Server, Some(config)).await;
-    let (mut sink, mut source) = ws.split();
-    let (mut reader, mut writer) = tokio::io::split(tcp);
-    let (flush, mut flushes) = tokio::sync::mpsc::channel(1);
-    let result = {
-        let upload = async {
-            while let Some(message) = source.next().await {
-                match message? {
-                    Message::Binary(bytes) => writer.write_all(&bytes).await?,
-                    Message::Text(text) => writer.write_all(text.as_bytes()).await?,
-                    Message::Ping(_) => {
-                        let _ = flush.try_send(());
-                    }
-                    Message::Close(_) => break,
-                    _ => {}
-                }
-            }
-            Ok::<(), anyhow::Error>(())
-        };
-        let download = async {
-            let mut buffer = vec![0; CHUNK_SIZE];
-            loop {
-                tokio::select! {
-                    _ = flushes.recv() => sink.flush().await?,
-                    count = reader.read(&mut buffer) => {
-                        let count = count?;
-                        if count == 0 { return Ok::<(), anyhow::Error>(()); }
-                        sink.send(Message::Binary(Bytes::copy_from_slice(&buffer[..count]))).await?;
-                    }
-                }
-            }
-        };
-        tokio::select! { result = upload => result, result = download => result }
-    };
-    let _ = sink.close().await;
     let _ = writer.shutdown().await;
-    result
+    let _ = sink.shutdown().await;
+    result?;
+    Ok(())
 }

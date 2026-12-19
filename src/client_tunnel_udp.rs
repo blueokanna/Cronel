@@ -1,9 +1,9 @@
 use crate::core::msg::{self, Codec, FrameWriter, Message, Ping};
 use crate::core::transport::DynStream;
 use crate::core::udp::{DATA_PING_INTERVAL, MAX_DATAGRAM, forwarder, queue_capacity, valid_packet};
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result};
 use std::net::SocketAddr;
-use tokio::io::AsyncRead;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::task::AbortOnDropHandle;
 
@@ -15,12 +15,12 @@ pub async fn run_udp_session(
     local_addr: SocketAddr,
     packet_size: usize,
     proxy_protocol_version: Option<String>,
-    mut cancel_rx: oneshot::Receiver<()>,
+    cancel_rx: oneshot::Receiver<()>,
     codec: Codec,
 ) -> Result<()> {
     let (reader, writer) = tokio::io::split(data);
 
-    let (to_data_tx, mut to_data_rx) = mpsc::channel(queue_capacity(packet_size));
+    let (to_data_tx, to_data_rx) = mpsc::channel(queue_capacity(packet_size));
     let (from_data_tx, from_data_rx) = mpsc::channel(queue_capacity(MAX_DATAGRAM));
 
     let forward = tokio::spawn(forwarder(
@@ -31,11 +31,25 @@ pub async fn run_udp_session(
         proxy_protocol_version,
     ));
 
-    let (fail_tx, mut fail_rx) = mpsc::channel::<anyhow::Error>(1);
     let forward = AbortOnDropHandle::new(forward);
-    let reader_task =
-        AbortOnDropHandle::new(tokio::spawn(data_reader(reader, from_data_tx, fail_tx)));
 
+    // Dropping a partial write is safe only when the entire session is discarded.
+    tokio::select! {
+        _ = cancel_rx => {
+            tracing::info!(%local_addr, "udp session replaced");
+            Ok(())
+        }
+        result = data_reader(reader, from_data_tx) => result,
+        result = forward => Ok(result?),
+        result = data_writer(writer, to_data_rx, codec) => result,
+    }
+}
+
+async fn data_writer<W: AsyncWrite + Unpin>(
+    writer: W,
+    mut to_data_rx: mpsc::Receiver<msg::UdpPacket>,
+    codec: Codec,
+) -> Result<()> {
     let mut frames = FrameWriter::new(writer);
     let mut batch = Vec::new();
     let mut ping = tokio::time::interval_at(
@@ -44,67 +58,71 @@ pub async fn run_udp_session(
     );
     ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
-    let result = loop {
+    loop {
         tokio::select! {
-            _ = &mut cancel_rx => {
-                tracing::info!(%local_addr, "udp session replaced");
-                break Ok(());
-            }
-            err = fail_rx.recv() => {
-                break match err {
-                    Some(e) => Err(e),
-                    None => Ok(()),
-                };
-            }
             _ = ping.tick() => {
-                if let Err(e) = frames.write(&Message::Ping(Ping::default()), codec).await {
-                    break Err(anyhow!("udp data ping: {e}"));
-                }
+                frames.write(&Message::Ping(Ping::default()), codec).await.context("udp data ping")?;
             }
             queued = to_data_rx.recv_many(&mut batch, WRITE_BATCH) => {
                 if queued == 0 {
-                    break Ok(());
+                    return Ok(());
                 }
-                let written = frames.write_batch(&batch, codec).await;
+                frames.write_udp_batch(&batch, codec).await.context("udp data write")?;
                 batch.clear();
-                if let Err(e) = written {
-                    break Err(anyhow!("udp data write: {e}"));
-                }
             }
         }
-    };
-
-    reader_task.abort();
-    forward.abort();
-    let _ = reader_task.await;
-    let _ = forward.await;
-    result
+    }
 }
 
-async fn data_reader<R: AsyncRead + Unpin + Send + 'static>(
+async fn data_reader<R: AsyncRead + Unpin>(
     mut reader: R,
-    from_data_tx: mpsc::Sender<crate::core::msg::UdpPacket>,
-    fail_tx: mpsc::Sender<anyhow::Error>,
-) {
+    from_data_tx: mpsc::Sender<msg::UdpPacket>,
+) -> Result<()> {
     // One scratch buffer per connection: the decoded message owns its payload,
     // so the buffer is immediately reusable.
     let mut body = Vec::with_capacity(2 * 1024);
     loop {
-        match msg::read_udp_msg_into(&mut reader, &mut body).await {
-            Ok((Message::UdpPacket(pkt), _)) => {
+        match msg::read_udp_msg_into(&mut reader, &mut body)
+            .await
+            .context("udp data read")?
+            .0
+        {
+            Message::UdpPacket(pkt) => {
                 tracing::trace!(len = pkt.content.len(), "udp packet from data");
                 if valid_packet(&pkt) {
                     let _ = from_data_tx.try_send(pkt);
                 }
             }
-            Ok((Message::Ping(_), _)) => {}
-            Ok((other, _)) => {
-                tracing::debug!(ty = other.type_byte(), "udp data unexpected message");
-            }
-            Err(e) => {
-                let _ = fail_tx.send(anyhow!("udp data read: {e}")).await;
-                return;
-            }
+            Message::Ping(_) => {}
+            other => tracing::debug!(ty = other.type_byte(), "udp data unexpected message"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::transport::boxed_stream;
+    use tokio::io::{AsyncReadExt, duplex};
+
+    #[tokio::test(start_paused = true)]
+    async fn replacement_interrupts_a_blocked_ping() {
+        let (data, mut peer) = duplex(1);
+        let (cancel, replaced) = oneshot::channel();
+        let session = tokio::spawn(run_udp_session(
+            boxed_stream(data),
+            "127.0.0.1:9000".parse().unwrap(),
+            1500,
+            None,
+            replaced,
+            Codec::Binary,
+        ));
+        peer.read_u8().await.unwrap();
+        cancel.send(()).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(1), session)
+            .await
+            .expect("blocked ping prevented UDP session replacement")
+            .unwrap()
+            .unwrap();
     }
 }

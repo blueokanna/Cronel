@@ -109,3 +109,24 @@ fn diff_tunnels(old: &[TunnelConfig], new: &[TunnelConfig]) -> TunnelChanges {
         updated,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn changing_only_the_failover_transport_reconnects_control() {
+        let mut cfg: ClientConfig = crate::core::config::parse_config_toml(
+            "transport.protocol='kcp'\ntransport.fallbackProtocol='tcp'",
+            std::path::Path::new("agent.toml"),
+        )
+        .unwrap();
+        cfg.complete();
+        let mut next = cfg.clone();
+        next.transport.fallback_protocol = Some("wss".into());
+        assert_eq!(
+            outcome_level(&plan_reload(&cfg, &next)),
+            ReloadLevel::ReconnectControl
+        );
+    }
+}

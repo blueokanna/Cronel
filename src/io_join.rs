@@ -1,68 +1,176 @@
 use std::{
+    future::poll_fn,
     io,
     pin::Pin,
-    task::{Context, Poll},
+    task::{Context, Poll, ready},
 };
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf, copy_bidirectional_with_sizes};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-const JOIN_BUF: usize = 16 * 1024;
+const INITIAL_BUFFER_SIZE: usize = 4 * 1024;
+const MAX_BUFFER_SIZE: usize = 32 * 1024;
 
-pub async fn join<A, B>(mut a: A, mut b: B) -> std::io::Result<(u64, u64)>
-where
-    A: AsyncRead + AsyncWrite + Unpin,
-    B: AsyncRead + AsyncWrite + Unpin,
-{
-    copy_bidirectional_with_sizes(&mut a, &mut b, JOIN_BUF, JOIN_BUF).await
+enum TransferState {
+    Copying,
+    Flushing,
+    ShuttingDown,
+    Done,
 }
 
-// Server accounting includes bytes read before an I/O error. Only this task
-// owns the stream, so these counters need neither atomics nor heap storage.
-struct Metered<S> {
-    stream: S,
-    read: u64,
+struct Transfer {
+    buf: Vec<u8>,
+    pos: usize,
+    end: usize,
+    bytes_read: u64,
+    needs_flush: bool,
+    state: TransferState,
 }
 
-impl<S: AsyncRead + Unpin> AsyncRead for Metered<S> {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        let before = buf.filled().len();
-        let result = Pin::new(&mut self.stream).poll_read(cx, buf);
-        if let Poll::Ready(Ok(())) = result {
-            self.read += (buf.filled().len() - before) as u64;
+impl Transfer {
+    fn new() -> Self {
+        Self {
+            buf: Vec::new(),
+            pos: 0,
+            end: 0,
+            bytes_read: 0,
+            needs_flush: false,
+            state: TransferState::Copying,
         }
-        result
     }
-}
-impl<S: AsyncWrite + Unpin> AsyncWrite for Metered<S> {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
+
+    fn poll<R, W>(
+        &mut self,
         cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.stream).poll_write(cx, buf)
-    }
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.stream).poll_flush(cx)
-    }
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.stream).poll_shutdown(cx)
+        reader: &mut R,
+        writer: &mut W,
+    ) -> Poll<io::Result<()>>
+    where
+        R: AsyncRead + Unpin,
+        W: AsyncWrite + Unpin,
+    {
+        let mut reader = Pin::new(reader);
+        let mut writer = Pin::new(writer);
+        let budget = ready!(tokio::task::coop::poll_proceed(cx));
+
+        loop {
+            match self.state {
+                TransferState::Copying => {
+                    while self.pos < self.end {
+                        let n = ready!(retry_interrupted(|| {
+                            writer
+                                .as_mut()
+                                .poll_write(cx, &self.buf[self.pos..self.end])
+                        }))?;
+                        if n == 0 {
+                            return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+                        }
+                        self.pos += n;
+                        self.needs_flush = true;
+                        budget.made_progress();
+                    }
+
+                    // Grow only after draining a full buffer. Idle and small-message
+                    // directions retain their initial capacity.
+                    let size = self.buf.len();
+                    if self.end == size && size < MAX_BUFFER_SIZE {
+                        self.buf.resize((size * 2).max(INITIAL_BUFFER_SIZE), 0);
+                    }
+                    self.pos = 0;
+                    self.end = 0;
+
+                    let mut buf = ReadBuf::new(&mut self.buf);
+                    match retry_interrupted(|| reader.as_mut().poll_read(cx, &mut buf))? {
+                        Poll::Ready(()) => {
+                            budget.made_progress();
+                            self.end = buf.filled().len();
+                            self.bytes_read += self.end as u64;
+                            if self.end == 0 {
+                                self.buf = Vec::new();
+                                self.state = TransferState::Flushing;
+                            }
+                        }
+                        Poll::Pending => {
+                            // A buffered writer may need to flush before the reader
+                            // can receive a response from the remote end.
+                            if self.needs_flush {
+                                ready!(writer.as_mut().poll_flush(cx))?;
+                                self.needs_flush = false;
+                                budget.made_progress();
+                            }
+                            return Poll::Pending;
+                        }
+                    }
+                }
+                TransferState::Flushing => {
+                    ready!(writer.as_mut().poll_flush(cx))?;
+                    budget.made_progress();
+                    self.state = TransferState::ShuttingDown;
+                }
+                TransferState::ShuttingDown => {
+                    ready!(writer.as_mut().poll_shutdown(cx))?;
+                    budget.made_progress();
+                    self.state = TransferState::Done;
+                }
+                TransferState::Done => return Poll::Ready(Ok(())),
+            }
+        }
     }
 }
 
-pub async fn join_counted<A, B>(a: A, b: B) -> (u64, u64, Option<std::io::Error>)
+fn retry_interrupted<T>(mut poll: impl FnMut() -> Poll<io::Result<T>>) -> Poll<io::Result<T>> {
+    loop {
+        match poll() {
+            Poll::Ready(Err(err)) if err.kind() == io::ErrorKind::Interrupted => continue,
+            result => return result,
+        }
+    }
+}
+
+pub async fn join<A, B>(a: A, b: B) -> io::Result<(u64, u64)>
 where
     A: AsyncRead + AsyncWrite + Unpin,
     B: AsyncRead + AsyncWrite + Unpin,
 {
-    let mut a = Metered { stream: a, read: 0 };
-    let mut b = Metered { stream: b, read: 0 };
+    let (a_to_b, b_to_a, err) = join_counted(a, b).await;
+    match err {
+        Some(err) => Err(err),
+        None => Ok((a_to_b, b_to_a)),
+    }
+}
 
-    let err = copy_bidirectional_with_sizes(&mut a, &mut b, JOIN_BUF, JOIN_BUF)
-        .await
-        .err();
+pub async fn join_counted<A, B>(mut a: A, mut b: B) -> (u64, u64, Option<io::Error>)
+where
+    A: AsyncRead + AsyncWrite + Unpin,
+    B: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut a_to_b = Transfer::new();
+    let mut b_to_a = Transfer::new();
+    let err = poll_fn(|cx| {
+        let forward = a_to_b.poll(cx, &mut a, &mut b)?;
+        let reverse = b_to_a.poll(cx, &mut b, &mut a)?;
+        ready!(forward);
+        ready!(reverse);
+        Poll::Ready(Ok(()))
+    })
+    .await
+    .err();
 
-    (a.read, b.read, err)
+    (a_to_b.bytes_read, b_to_a.bytes_read, err)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncWriteExt, duplex};
+
+    #[tokio::test]
+    async fn counted_join_keeps_bytes_read_before_a_failed_write() {
+        let (mut source, a) = duplex(64);
+        let (target, b) = duplex(64);
+        source.write_all(b"request").await.unwrap();
+        drop(target);
+
+        let (forward, reverse, error) = join_counted(a, b).await;
+        assert_eq!((forward, reverse), (7, 0));
+        assert_eq!(error.unwrap().kind(), io::ErrorKind::BrokenPipe);
+    }
 }

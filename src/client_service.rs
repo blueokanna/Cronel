@@ -95,9 +95,9 @@ impl Service {
                     session_id.clone(),
                     address_attempt,
                     connect_cancel,
-                    || {
+                    |protocol| {
                         on_status(ClientStatus::Running);
-                        on_log("INFO  connected to server".into());
+                        on_log(format!("INFO  connected to server via {}", protocol.as_str()));
                     },
                     Arc::clone(&on_tunnel_remote),
                     Arc::clone(&on_tunnel_removed),

@@ -346,9 +346,7 @@ impl Default for ServerConfig {
 impl ServerConfig {
     pub fn load(path: impl AsRef<Path>) -> anyhow::Result<Self> {
         let path = path.as_ref();
-        let file = super::read_toml_file(path)?;
-        let expanded = super::expand_env_placeholders(&file)?;
-        let mut cfg: Self = super::parse_config_toml(&expanded, path)?;
+        let mut cfg: Self = super::load_profile(path)?;
         let base = path.parent().unwrap_or_else(|| Path::new("."));
         cfg.resolve_paths(base);
         cfg.complete();
@@ -402,6 +400,11 @@ impl ServerConfig {
 
     pub fn validate(&self) -> anyhow::Result<()> {
         self.log.validate()?;
+        let tls = &self.transport.tls;
+        anyhow::ensure!(
+            tls.cert_file.trim().is_empty() == tls.key_file.trim().is_empty(),
+            "transport.tls.certFile and keyFile must be configured together"
+        );
         anyhow::ensure!(
             (1..=u16::MAX as usize).contains(&self.udp_packet_size),
             "udpPacketSize must be in 1..=65535"

@@ -1,4 +1,4 @@
-use super::{HANDSHAKE, Identity, identity, pin};
+use super::{HANDSHAKE, Identity, canonical_address, dual::native_ipv6, identity, pin};
 use anyhow::{Context, Result, ensure};
 use nextjson::NsonDeserialize;
 use quinn::{Connection, Endpoint};
@@ -19,6 +19,10 @@ const WAIT: Duration = Duration::from_secs(60);
 #[njson(deny_unknown_fields)]
 pub(super) struct Config {
     bind: SocketAddr,
+    #[njson(default)]
+    bind_v4: Option<SocketAddr>,
+    #[njson(default)]
+    relay: String,
     peer_sha256: [String; 2],
     tls: Identity,
 }
@@ -35,7 +39,45 @@ pub(super) async fn serve(cfg: Config) -> Result<()> {
         allowed[0] != allowed[1],
         "peers must have distinct certificates"
     );
-    let (endpoint, _) = cfg.tls.endpoint(cfg.bind, true)?;
+    use super::relay::{self, Mode};
+    cfg.tls.validate()?;
+    let mode = Mode::parse(&cfg.relay)?;
+    if let Some(bind_v4) = cfg.bind_v4 {
+        ensure!(mode != Mode::Only, "bind_v4 requires direct UDP rendezvous");
+        ensure!(
+            native_ipv6(cfg.bind) && bind_v4.is_ipv4(),
+            "dual-stack rendezvous requires IPv6 bind and IPv4 bind_v4"
+        );
+    }
+    if mode == Mode::Off {
+        return serve_direct(&cfg, allowed).await;
+    }
+    let listener = tokio::net::TcpListener::bind(cfg.bind).await?;
+    tracing::info!(bind = %listener.local_addr()?, "peer TCP relay listening");
+    let relay = relay::serve(listener, &cfg.tls, allowed);
+    if mode == Mode::Only {
+        return relay.await;
+    }
+    tokio::select! {
+        result = serve_direct(&cfg, allowed) => result,
+        result = relay => result,
+    }
+}
+
+async fn serve_direct(cfg: &Config, allowed: [[u8; 32]; 2]) -> Result<()> {
+    let (primary, _) = cfg.tls.endpoint(cfg.bind, true, cfg.bind_v4.is_some())?;
+    if let Some(bind_v4) = cfg.bind_v4 {
+        let (ipv4, _) = cfg.tls.endpoint(bind_v4, true, false)?;
+        tokio::try_join!(
+            serve_endpoint(primary, allowed),
+            serve_endpoint(ipv4, allowed)
+        )?;
+        return Ok(());
+    }
+    serve_endpoint(primary, allowed).await
+}
+
+pub(super) async fn serve_endpoint(endpoint: Endpoint, allowed: [[u8; 32]; 2]) -> Result<()> {
     let slots = Arc::new(Slots::new([None, None]));
     let limit = Arc::new(Semaphore::new(32));
     tracing::info!(bind = %endpoint.local_addr()?, "peer rendezvous listening");
@@ -80,7 +122,7 @@ async fn introduce(link: &Connection, slot: usize, slots: &Slots) -> Result<()> 
         Ok::<_, anyhow::Error>(send)
     })
     .await??;
-    let address = link.remote_address();
+    let address = canonical_address(link.remote_address());
     let (tx, rx) = oneshot::channel();
     {
         let mut slots = slots.lock().unwrap_or_else(|e| e.into_inner());
@@ -114,5 +156,5 @@ pub(super) async fn discover(
     let bytes = timeout(WAIT + HANDSHAKE, recv.read_to_end(64)).await??;
     let remote = std::str::from_utf8(&bytes)?.parse()?;
     link.close(0u32.into(), b"introduction complete");
-    Ok(remote)
+    Ok(canonical_address(remote))
 }
